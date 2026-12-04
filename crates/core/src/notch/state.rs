@@ -3,16 +3,18 @@ pub enum Tab {
     Play,
     Shelf,
     Timer,
+    Todo,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Play, Tab::Shelf, Tab::Timer];
+    pub const ALL: [Tab; 4] = [Tab::Play, Tab::Shelf, Tab::Timer, Tab::Todo];
 
     pub fn title(self) -> &'static str {
         match self {
             Tab::Play => "Putar",
             Tab::Shelf => "Rak",
             Tab::Timer => "Timer",
+            Tab::Todo => "Tugas",
         }
     }
 }
@@ -66,6 +68,8 @@ pub fn step(mode: Mode, ev: Event, open_on: OpenOn, hovering: bool) -> Mode {
 pub enum Activity {
     TimerEnding,
     Download,
+    Pill,
+    Meeting,
     Player,
     Lyrics,
     Music,
@@ -73,6 +77,7 @@ pub enum Activity {
     Timer,
     Shelf,
     Glance,
+    GlancePair,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,6 +92,9 @@ pub struct Live {
     pub glance: bool,
     pub download: bool,
     pub wide_music: bool,
+    pub pill: bool,
+    pub meeting: bool,
+    pub glance_pair: bool,
 }
 
 pub fn activity(l: &Live) -> Option<Activity> {
@@ -95,6 +103,12 @@ pub fn activity(l: &Live) -> Option<Activity> {
     }
     if l.download {
         return Some(Activity::Download);
+    }
+    if l.pill {
+        return Some(Activity::Pill);
+    }
+    if l.meeting {
+        return Some(Activity::Meeting);
     }
     if l.media && l.wide_music {
         return Some(Activity::Player);
@@ -115,7 +129,7 @@ pub fn activity(l: &Live) -> Option<Activity> {
         return Some(Activity::Shelf);
     }
     if l.glance {
-        return Some(Activity::Glance);
+        return Some(if l.glance_pair { Activity::GlancePair } else { Activity::Glance });
     }
     None
 }
@@ -132,15 +146,24 @@ pub enum View {
 pub struct Look {
     pub view: View,
     pub peek: bool,
+    pub rows: u8,
+}
+
+pub const TODO_MAX_ROWS: u8 = 7;
+pub const TODO_ROW: f32 = 38.0;
+
+pub fn todo_height(rows: u8) -> f32 {
+    let list = rows.min(TODO_MAX_ROWS + 1) as f32 * TODO_ROW;
+    48.0 + list.max(140.0) + 30.0
 }
 
 pub fn look(mode: Mode, act: Option<Activity>) -> Look {
-    let collapsed = |peek| Look { view: act.map_or(View::Rest, View::Compact), peek };
+    let collapsed = |peek| Look { view: act.map_or(View::Rest, View::Compact), peek, rows: 0 };
     match mode {
         Mode::Rest => collapsed(false),
         Mode::Peek => collapsed(true),
-        Mode::Open(t) => Look { view: View::Open(t), peek: false },
-        Mode::Drop => Look { view: View::Drop, peek: false },
+        Mode::Open(t) => Look { view: View::Open(t), peek: false, rows: 0 },
+        Mode::Drop => Look { view: View::Drop, peek: false, rows: 0 },
     }
 }
 
@@ -158,11 +181,14 @@ pub fn size(l: Look, dpi: f32) -> Size {
         View::Rest => (184.0, 30.0, 15.0),
         View::Compact(Activity::Lyrics) => (420.0, 32.0, 16.0),
         View::Compact(Activity::Glance) => (220.0, 30.0, 15.0),
+        View::Compact(Activity::GlancePair) => (300.0, 30.0, 15.0),
         View::Compact(Activity::Download) => (300.0, 36.0, 18.0),
+        View::Compact(Activity::Pill) => (330.0, 36.0, 18.0),
         View::Compact(Activity::Player) => (540.0, 100.0, 30.0),
         View::Compact(_) => (292.0, 30.0, 15.0),
-        View::Open(Tab::Play) => (600.0, 214.0, 28.0),
-        View::Open(_) => (600.0, 176.0, 28.0),
+        View::Open(Tab::Play) => (600.0, 226.0, 28.0),
+        View::Open(Tab::Todo) => (600.0, todo_height(l.rows), 28.0),
+        View::Open(_) => (600.0, 188.0, 28.0),
         View::Drop => (520.0, 120.0, 28.0),
     };
     if l.peek && matches!(l.view, View::Rest | View::Compact(_)) {
@@ -183,7 +209,6 @@ pub fn shadow(l: Look) -> (f32, f32, f32) {
 }
 
 pub mod motion {
-    pub const DWELL_MS: u32 = 300;
     pub const PEEK_RATIO: f32 = 0.9;
     pub const PEEK_PERIOD_MS: u32 = 34;
     pub const OPEN_RATIO: f32 = 0.78;
@@ -244,7 +269,7 @@ mod tests {
 
     #[test]
     fn activity_priority() {
-        let base = Live { media: true, playing: true, lyric_line: true, lyrics_on: true, timer_left_s: Some(30), charging_fresh: true, shelf: 2, glance: true, download: true, wide_music: false };
+        let base = Live { media: true, playing: true, lyric_line: true, lyrics_on: true, timer_left_s: Some(30), charging_fresh: true, shelf: 2, glance: true, download: true, wide_music: false, pill: false, meeting: false, glance_pair: false };
         assert_eq!(activity(&base), Some(Activity::TimerEnding));
         assert_eq!(activity(&Live { timer_left_s: Some(300), ..base }), Some(Activity::Download), "unduhan di atas lirik dan musik");
         let l = Live { timer_left_s: Some(300), download: false, ..base };
@@ -252,6 +277,8 @@ mod tests {
         assert_eq!(activity(&Live { wide_music: true, playing: false, ..l }), Some(Activity::Player), "dijeda: tetap tampil");
         assert_eq!(activity(&Live { wide_music: true, media: false, playing: false, charging_fresh: false, timer_left_s: None, shelf: 0, glance: false, ..l }), None, "tanpa lagu: notch kosong");
         assert_eq!(activity(&Live { wide_music: true, download: true, ..l }), Some(Activity::Download));
+        assert_eq!(activity(&Live { pill: true, ..l }), Some(Activity::Pill), "pill di atas musik, di bawah unduhan");
+        assert_eq!(activity(&Live { pill: true, download: true, ..l }), Some(Activity::Download));
         assert_eq!(activity(&l), Some(Activity::Lyrics));
         assert_eq!(activity(&Live { lyrics_on: false, ..l }), Some(Activity::Music));
         assert_eq!(activity(&Live { playing: false, ..l }), Some(Activity::Music), "dijeda: lirik ringkas tidak tampil");
@@ -262,6 +289,8 @@ mod tests {
         let idle = Live { charging_fresh: false, timer_left_s: None, shelf: 0, ..no_media };
         assert_eq!(activity(&idle), Some(Activity::Glance), "sapaan & info hanya bila tidak ada apa-apa lagi");
         assert_eq!(activity(&Live { glance: false, ..idle }), None);
+        assert_eq!(activity(&Live { glance_pair: true, ..idle }), Some(Activity::GlancePair));
+        assert_eq!(activity(&Live { glance_pair: true, glance: false, ..idle }), None);
         assert_eq!(activity(&Live::default()), None);
     }
 
@@ -273,6 +302,8 @@ mod tests {
         assert_eq!((peek.w - rest.w, peek.h - rest.h), PEEK_GROW);
         let glance = size(look(Mode::Rest, Some(Activity::Glance)), 1.0);
         assert!(glance.w > rest.w && glance.w < 240.0 && glance.h == rest.h, "sapaan & info sedikit lebih lebar dari notch kosong");
+        let pair = size(look(Mode::Rest, Some(Activity::GlancePair)), 1.0);
+        assert!(pair.w > glance.w && pair.h == glance.h, "dua modul butuh Capsule lebih lebar");
         let player = size(look(Mode::Rest, Some(Activity::Player)), 1.0);
         assert!(player.w > 500.0 && player.w < 600.0 && player.h > 80.0 && player.h < 214.0, "lebar: lebih kecil dari panel terbuka");
         let dl = size(look(Mode::Rest, Some(Activity::Download)), 1.0);
@@ -282,10 +313,15 @@ mod tests {
         assert!(music.w > rest.w && music.h == rest.h);
         assert!(lyr.w > music.w && lyr.h >= music.h && lyr.h < 40.0, "lirik ringkas: satu baris yang lebih lebar");
         let open = size(look(Mode::Open(Tab::Play), Some(Activity::Music)), 1.0);
-        assert_eq!((open.w, open.h, open.radius), (600.0, 214.0, 28.0));
+        assert_eq!((open.w, open.h, open.radius), (600.0, 226.0, 28.0));
         for t in Tab::ALL {
             assert_eq!(size(look(Mode::Open(t), None), 1.0).w, 600.0);
         }
+        let few = size(Look { rows: 2, ..look(Mode::Open(Tab::Todo), None) }, 1.0);
+        let many = size(Look { rows: 6, ..look(Mode::Open(Tab::Todo), None) }, 1.0);
+        let capped = size(Look { rows: 30, ..look(Mode::Open(Tab::Todo), None) }, 1.0);
+        assert_eq!(few.h, 48.0 + 140.0 + 30.0);
+        assert!(many.h > few.h && capped.h == todo_height(TODO_MAX_ROWS + 1) && capped.h <= 384.0);
         let b = size(look(Mode::Open(Tab::Play), None), 1.5);
         assert_eq!((b.w, b.radius), (900.0, 42.0));
     }
@@ -296,5 +332,13 @@ mod tests {
         let (b1, y1, o1) = shadow(look(Mode::Open(Tab::Play), None));
         assert!(o0 < 0.3 && o1 > o0);
         assert_eq!((b0, y0), (b1, y1));
+    }
+
+    #[test]
+    fn meeting_sits_between_pills_and_music() {
+        let l = Live { media: true, playing: true, meeting: true, ..Live::default() };
+        assert_eq!(activity(&l), Some(Activity::Meeting));
+        assert_eq!(activity(&Live { pill: true, ..l }), Some(Activity::Pill));
+        assert_eq!(activity(&Live { meeting: false, ..l }), Some(Activity::Music));
     }
 }

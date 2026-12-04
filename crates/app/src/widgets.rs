@@ -23,6 +23,12 @@ use windows_numerics::{Vector2, Vector3};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const T_TICK: usize = 1;
+const T_GUARD: usize = 9;
+const CMD_IMAGE: usize = 3;
+const CMD_ARRANGE: usize = 4;
+const CMD_SIZE_S: usize = 5;
+const CMD_SIZE_M: usize = 6;
+const CMD_SIZE_L: usize = 7;
 const T_REMOVE: usize = 2;
 const T_GCLOSE: usize = 3;
 const T_SNAP: usize = 4;
@@ -56,6 +62,7 @@ struct Widget {
     sig: String,
     hover: bool,
     tracking: bool,
+    image: String,
 }
 
 struct Drag {
@@ -84,6 +91,7 @@ struct Mgr {
     comp: Compositor,
     gfx: Option<Gfx>,
     dpi: f32,
+    mon: nacre_core::display::Area,
     list: Vec<Widget>,
     cache: HashMap<String, (CompositionDrawingSurface, i32, i32)>,
     edit: bool,
@@ -99,6 +107,9 @@ struct Mgr {
     slot: Option<Popup>,
     slot_at: Option<(i32, i32, i32, i32)>,
     snap: Option<(HWND, (i32, i32), (i32, i32), std::time::Instant)>,
+    cur_image: String,
+    on_desk: bool,
+    desk_ticks: u32,
 }
 
 thread_local! {
@@ -140,28 +151,29 @@ fn hit(r: Rect, x: f32, y: f32) -> bool {
     x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
 }
 
-fn en() -> bool {
-    prefs::get().lang == nacre_core::i18n::Lang::En
+fn lang() -> nacre_core::i18n::Lang {
+    prefs::get().lang
 }
 
 fn month_label(m: u32) -> String {
-    const EN: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-    if en() {
-        EN[((m + 11) % 12) as usize].to_string()
-    } else {
-        calendar::month_name(m).to_string()
-    }
+    nacre_core::i18n::month_name(lang(), m, calendar::month_name(m)).to_string()
 }
 
 fn weekday_label(wd: u32) -> String {
     const ID: [&str; 7] = ["Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"];
     const EN: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-    if en() { EN[(wd % 7) as usize] } else { ID[(wd % 7) as usize] }.to_string()
+    const ES: [&str; 7] = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"];
+    match lang() {
+        nacre_core::i18n::Lang::Id => ID[(wd % 7) as usize],
+        nacre_core::i18n::Lang::En => EN[(wd % 7) as usize],
+        nacre_core::i18n::Lang::Es => ES[(wd % 7) as usize],
+    }.to_string()
 }
 
 fn hhmm(h: u32, m: u32) -> String {
     if prefs::get().clock_24h {
-        format!("{h:02}.{m:02}")
+        let sep = if lang() == nacre_core::i18n::Lang::Id { '.' } else { ':' };
+        format!("{h:02}{sep}{m:02}")
     } else {
         format!("{}:{m:02}", if h % 12 == 0 { 12 } else { h % 12 })
     }
@@ -172,11 +184,28 @@ fn utc_minutes() -> i32 {
     (n.hour * 60 + n.minute) as i32 - sys::utc_offset_min()
 }
 
-fn area(dpi: f32) -> widgets::Rect {
-    let (sw, sh) = sys::screen_size();
+fn area(mon: nacre_core::display::Area, dpi: f32) -> widgets::Rect {
     let top = (44.0 * dpi) as i32;
     let side = (20.0 * dpi) as i32;
-    (side, top, sw - 2 * side, sh - top - (120.0 * dpi) as i32)
+    (mon.x + side, mon.y + top, mon.w - 2 * side, mon.h - top - (120.0 * dpi) as i32)
+}
+
+fn widget_monitor() -> nacre_core::display::Monitor {
+    nacre_platform::monitors::target(prefs::get().widget_screen)
+}
+
+/// Pilih gambar lalu salin ke folder pengaturan supaya tetap ada walau file aslinya dipindah.
+fn pick_image() -> Option<String> {
+    let src = nacre_platform::pick::open_file(&prefs::tr("Pilih gambar untuk widget"), &[("Gambar", "*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp")])?;
+    let dir = paths::config_dir().join("widget-images");
+    let _ = std::fs::create_dir_all(&dir);
+    let ext = std::path::Path::new(&src).extension().and_then(|e| e.to_str()).unwrap_or("png").to_lowercase();
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let dst = dir.join(format!("img-{stamp}.{ext}"));
+    match std::fs::copy(&src, &dst) {
+        Ok(_) => Some(dst.to_string_lossy().into_owned()),
+        Err(_) => Some(src),
+    }
 }
 
 fn style() -> u8 {
@@ -203,13 +232,15 @@ pub fn init(comp: &Compositor) -> windows_core::Result<()> {
         let class = w!("AbraWidgetsCtl");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(ctl_proc), hInstance: hi, lpszClassName: class, ..Default::default() });
         let ctl = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("abra-widgets"), WS_POPUP, 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hi), None)?;
-        let dpi = windows::Win32::UI::HiDpi::GetDpiForSystem().max(96) as f32 / 96.0;
+        let monitor = widget_monitor();
+        let dpi = monitor.scale();
         MGR.with(|c| {
             *c.borrow_mut() = Some(Mgr {
                 ctl,
                 comp: comp.clone(),
                 gfx: Gfx::shared(comp).ok(),
                 dpi,
+                mon: monitor.area,
                 list: Vec::new(),
                 cache: HashMap::new(),
                 edit: false,
@@ -225,10 +256,14 @@ pub fn init(comp: &Compositor) -> windows_core::Result<()> {
                 slot: None,
                 slot_at: None,
                 snap: None,
+                cur_image: String::new(),
+                on_desk: false,
+                desk_ticks: 0,
             })
         });
         prefs::listen(ctl);
         SetTimer(Some(ctl), T_TICK, 1000, None);
+        SetTimer(Some(ctl), T_GUARD, 250, None);
     }
     with(|m| m.load());
     Ok(())
@@ -244,7 +279,7 @@ impl Mgr {
     }
 
     fn grid(&self) -> ((i32, i32), i32, (i32, i32)) {
-        let ar = area(self.dpi);
+        let ar = area(self.mon, self.dpi);
         let step = self.pitch();
         let gap = (widgets::GAP * self.dpi).round() as i32;
         ((ar.0, ar.1), step, (((ar.2 + gap) / step).max(1), ((ar.3 + gap) / step).max(1)))
@@ -274,6 +309,12 @@ impl Mgr {
     }
 
     fn slot_kind(&self, skip: Option<usize>, kind: Kind, pos: (i32, i32)) -> (i32, i32) {
+        if !prefs::get().widget_arrange {
+            // Susun otomatis mati: widget tetap di tempat ia dilepas (hanya dijaga tetap di layar).
+            let (sw, sh) = sys::screen_size();
+            let (w, h) = widgets::size_of(kind, self.dpi);
+            return (pos.0.clamp(0, (sw - w as i32).max(0)), pos.1.clamp(0, (sh - h as i32).max(0)));
+        }
         let (_, _, grid) = self.grid();
         let (cw, ch) = kind.cells();
         let cell = widgets::nearest_cell(&self.cells_taken(skip), (cw as i32, ch as i32), self.cell_of(pos), grid).unwrap_or_else(|| self.cell_of(pos));
@@ -289,9 +330,13 @@ impl Mgr {
         let placed = widgets::from_text(&std::fs::read_to_string(list_file()).unwrap_or_default());
         let mut moved = false;
         for p in placed {
-            let at = self.slot_kind(None, p.kind, (p.x, p.y));
-            moved |= at != (p.x, p.y);
-            self.spawn(p.kind, at, false);
+            let want = (p.x + self.mon.x, p.y + self.mon.y);
+            let at = self.slot_kind(None, p.kind, want);
+            moved |= at != want;
+            if let Some(i) = self.spawn(p.kind, at, false) {
+                self.list[i].image = p.image.clone();
+                self.paint(i);
+            }
         }
         if moved {
             self.save();
@@ -300,21 +345,48 @@ impl Mgr {
     }
 
     fn save(&self) {
-        let list: Vec<Placed> = self.list.iter().map(|w| Placed { kind: w.kind, x: w.pos.0, y: w.pos.1 }).collect();
+        let list: Vec<Placed> = self.list.iter().map(|w| Placed { kind: w.kind, x: w.pos.0 - self.mon.x, y: w.pos.1 - self.mon.y, image: w.image.clone() }).collect();
         let _ = std::fs::create_dir_all(paths::config_dir());
         let _ = std::fs::write(list_file(), widgets::to_text(&list));
     }
 
-    fn rebuild_all(&mut self) {
-        let placed: Vec<(Kind, (i32, i32))> = self.list.iter().map(|w| (w.kind, w.pos)).collect();
+    fn follow_monitor(&mut self) -> bool {
+        let m = widget_monitor();
+        if m.area == self.mon && (m.scale() - self.dpi).abs() < 0.01 {
+            return false;
+        }
+        let old = self.mon;
+        let rel: Vec<(Kind, (i32, i32))> = self.list.iter().map(|w| (w.kind, (w.pos.0 - old.x, w.pos.1 - old.y))).collect();
         for w in self.list.drain(..) {
             unsafe {
                 let _ = DestroyWindow(w.popup.hwnd);
             }
         }
         self.cache.clear();
-        for (k, p) in placed {
-            self.spawn(k, p, false);
+        self.mon = m.area;
+        self.dpi = m.scale();
+        for (k, r) in rel {
+            let at = self.slot_kind(None, k, (r.0 + m.area.x, r.1 + m.area.y));
+            self.spawn(k, at, false);
+        }
+        self.save();
+        log::line("widgets", &format!("pindah ke layar {}x{} di ({},{})", m.area.w, m.area.h, m.area.x, m.area.y));
+        true
+    }
+
+    fn rebuild_all(&mut self) {
+        let placed: Vec<(Kind, (i32, i32), String)> = self.list.iter().map(|w| (w.kind, w.pos, w.image.clone())).collect();
+        for w in self.list.drain(..) {
+            unsafe {
+                let _ = DestroyWindow(w.popup.hwnd);
+            }
+        }
+        self.cache.clear();
+        for (k, p, img) in placed {
+            if let Some(i) = self.spawn(k, p, false) {
+                self.list[i].image = img;
+                self.paint(i);
+            }
         }
     }
 
@@ -336,10 +408,16 @@ impl Mgr {
         }
         let _ = popup.content.SetOffset(Vector3 { X: m, Y: m, Z: 0.0 });
         unsafe {
+            // Jadikan desktop (Progman) sebagai pemilik: Show desktop / geser 3 jari ke bawah tidak menutupi widget lagi.
+            if let Ok(desk) = FindWindowW(w!("Progman"), None) {
+                if !desk.0.is_null() {
+                    SetWindowLongPtrW(popup.hwnd, GWLP_HWNDPARENT, desk.0 as isize);
+                }
+            }
             let _ = SetWindowPos(popup.hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
         popup.show();
-        self.list.push(Widget { kind, popup, pos, size: (w, h), hands: vec![], sig: String::new(), hover: false, tracking: false });
+        self.list.push(Widget { kind, popup, pos, size: (w, h), hands: vec![], sig: String::new(), hover: false, tracking: false, image: String::new() });
         let i = self.list.len() - 1;
         self.paint(i);
         if pop {
@@ -364,6 +442,7 @@ impl Mgr {
             Kind::Digital => format!("{}{}{}", n.day, n.hour, n.minute),
             Kind::Battery => format!("{:?}", sys::battery()),
             Kind::System => format!("{}-{}", self.cpu, self.ram),
+            Kind::Photo | Kind::PhotoSmall | Kind::PhotoLarge => String::new(),
         }
     }
 
@@ -374,6 +453,7 @@ impl Mgr {
         if let Ok(k) = content.Children() {
             let _ = k.RemoveAll();
         }
+        self.cur_image = self.list[i].image.clone();
         let hands = self.draw(&content, kind, w, h, false);
         if self.edit {
             self.badge(&content);
@@ -553,9 +633,11 @@ impl Mgr {
                 self.text(p, &format!("{} {}", month_label(n.month), n.year), 12.5 * d, 500, fg, 16.0 * d, h - 32.0 * d, 0, 0.6);
             }
             Kind::Month => {
-                let g = calendar::grid(n.year, n.month, !en());
+                let current_lang = lang();
+                let monday_first = current_lang != nacre_core::i18n::Lang::En;
+                let g = calendar::grid(n.year, n.month, monday_first);
                 self.text(p, &month_label(n.month).to_uppercase(), 11.0 * d, 700, RED, 14.0 * d, 11.0 * d, 0, 1.0);
-                let labels = calendar::weekday_labels(!en());
+                let labels = calendar::weekday_labels(current_lang, monday_first);
                 let (gx, gy) = (10.0 * d, 30.0 * d);
                 let cw = (w - 2.0 * gx) / 7.0;
                 let rows = g.rows.max(5) as f32;
@@ -611,6 +693,40 @@ impl Mgr {
                     let _ = self.rr(p, bar, 4.0 * d, track);
                     let fw = (bar.2 * *v as f32 / 100.0).max(8.0 * d);
                     let _ = self.rr(p, (bar.0, bar.1, fw, bar.3), 4.0 * d, col(*c, 255));
+                }
+            }
+            Kind::Photo | Kind::PhotoSmall | Kind::PhotoLarge => {
+                let path = if preview { String::new() } else { self.cur_image.clone() };
+                let (pw, ph) = (w.round() as u32, h.round() as u32);
+                let key = format!("photo|{pw}x{ph}|{path}");
+                let surf = match self.cache.get(&key).cloned() {
+                    Some(v) => Some(v),
+                    None if !path.is_empty() => nacre_platform::wic::decode_file_cover(&path, pw, ph)
+                        .and_then(|b| self.gfx.as_ref()?.surface_from_bgra(b.w, b.h, &b.bgra).ok())
+                        .map(|s| {
+                            let v = (s, pw as i32, ph as i32);
+                            self.cache.insert(key.clone(), v.clone());
+                            v
+                        }),
+                    None => None,
+                };
+                match surf {
+                    Some((s, sw, sh)) => {
+                        if let Some(v) = self.put(p, &s, 0.0, 0.0, sw as f32, sh as f32, 1.0) {
+                            let clip = || -> windows_core::Result<()> {
+                                let g = self.comp.CreateRoundedRectangleGeometry()?;
+                                g.SetSize(Vector2 { X: w, Y: h })?;
+                                g.SetCornerRadius(Vector2 { X: radius, Y: radius })?;
+                                v.SetClip(&self.comp.CreateGeometricClipWithGeometry(&g)?)
+                            };
+                            let _ = clip();
+                        }
+                    }
+                    None => {
+                        self.glyph(p, "\u{EB9F}", 30.0 * d, fg, w / 2.0, h / 2.0 - 16.0 * d, 0.8);
+                        let msg = if path.is_empty() { prefs::tr("Foto") } else { prefs::tr("Gambar tidak bisa dibuka") };
+                        self.text(p, msg, 13.0 * d, 600, fg, w / 2.0, h / 2.0 + 14.0 * d, 1, 0.7);
+                    }
                 }
             }
         }
@@ -677,6 +793,61 @@ impl Mgr {
         }
     }
 
+    /// Geser 3 jari ke bawah / Win+D (Show desktop) menyembunyikan widget: munculkan lagi.
+    fn guard(&mut self) {
+        let fg = unsafe { GetForegroundWindow() };
+        let mut buf = [0u16; 32];
+        let n = unsafe { GetClassNameW(fg, &mut buf) } as usize;
+        let cls = String::from_utf16_lossy(&buf[..n]);
+        let desk = matches!(cls.as_str(), "Progman" | "WorkerW");
+        for w in &self.list {
+            unsafe {
+                if !IsWindowVisible(w.popup.hwnd).as_bool() || IsIconic(w.popup.hwnd).as_bool() {
+                    let _ = ShowWindow(w.popup.hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+        }
+        // Show desktop menaruh lapisan desktop di atas widget; naikkan lagi beberapa kali selama animasinya.
+        self.desk_ticks = if desk { self.desk_ticks.saturating_add(1) } else { 0 };
+        if desk && self.drag.is_none() && matches!(self.desk_ticks, 1 | 2 | 4 | 8) {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            for w in &self.list {
+                unsafe {
+                    let _ = SetWindowPos(w.popup.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+                    let _ = SetWindowPos(w.popup.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+                }
+            }
+        }
+        self.on_desk = desk;
+    }
+
+    /// Ganti ukuran widget Foto (kecil 1×1, sedang 2×2, besar 3×3) dengan gambar dan posisi yang sama.
+    fn resize(&mut self, i: usize, kind: Kind) {
+        if i >= self.list.len() || self.list[i].kind == kind {
+            return;
+        }
+        let old = self.list.remove(i);
+        unsafe {
+            let _ = DestroyWindow(old.popup.hwnd);
+        }
+        let pos = self.slot_kind(None, kind, old.pos);
+        if let Some(j) = self.spawn(kind, pos, true) {
+            self.list[j].image = old.image;
+            self.paint(j);
+        }
+        self.save();
+    }
+
+    fn choose_image(&mut self, i: usize) {
+        let Some(p) = pick_image() else { return };
+        if let Some(w) = self.list.get_mut(i) {
+            w.image = p;
+        }
+        self.cache.retain(|k, _| !k.starts_with("photo|"));
+        self.paint(i);
+        self.save();
+    }
+
     fn tick(&mut self) {
         self.ticks = self.ticks.wrapping_add(1);
         if self.ticks % 2 == 0 {
@@ -729,7 +900,9 @@ impl Mgr {
         self.move_to(i, pos, true);
         let size = (self.list[i].size.0 as i32, self.list[i].size.1 as i32);
         let spot = self.slot_for(Some(i), size, pos);
-        self.show_slot((spot.0, spot.1, size.0, size.1));
+        if prefs::get().widget_arrange {
+            self.show_slot((spot.0, spot.1, size.0, size.1));
+        }
         unsafe {
             let _ = SetWindowPos(self.list[i].popup.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
@@ -852,7 +1025,20 @@ impl Mgr {
                 self.cell_px(cell)
             }
         };
+        let image = if kind.is_photo() {
+            match pick_image() {
+                Some(p) => p,
+                None => return None,
+            }
+        } else {
+            String::new()
+        };
         let i = self.spawn(kind, pos, at.is_none())?;
+        if !image.is_empty() {
+            self.list[i].image = image;
+            self.paint(i);
+            self.save();
+        }
         if at.is_none() {
             self.save();
         }
@@ -897,7 +1083,8 @@ impl Mgr {
             Kind::Clock | Kind::WorldClock | Kind::Digital => launch::open("ms-clock:"),
             Kind::Calendar | Kind::Month => launch::open("ms-actioncenter:"),
             Kind::Battery => launch::open("ms-settings:batterysaver"),
-            Kind::System => launch::run("taskmgr.exe", ""),
+            Kind::System => launch::show("taskmgr.exe", ""),
+            Kind::Photo | Kind::PhotoSmall | Kind::PhotoLarge => {}
         }
     }
 
@@ -905,9 +1092,21 @@ impl Mgr {
         let (x, y) = cursor();
         let d = self.dpi;
         if self.menu.is_none() {
-            self.menu = Menu::new(&self.comp, self.ctl, d, sys::screen_size(), Tier::Full).ok();
+            self.menu = Menu::new(&self.comp, self.ctl, d, Tier::Full).ok();
         }
-        let items = vec![MItem::action(CMD_EDIT, prefs::tr("Edit Widget\u{2026}"), true), MItem::action(CMD_REMOVE, prefs::tr("Hapus Widget"), true)];
+        let mut items = vec![];
+        if self.list.get(i).is_some_and(|w| w.kind.is_photo()) {
+            items.push(MItem::action(CMD_IMAGE, prefs::tr("Ganti Gambar\u{2026}"), true));
+            let cur = self.list[i].kind;
+            for (cmd, k, label) in [(CMD_SIZE_S, Kind::PhotoSmall, "Ukuran Kecil"), (CMD_SIZE_M, Kind::Photo, "Ukuran Sedang"), (CMD_SIZE_L, Kind::PhotoLarge, "Ukuran Besar")] {
+                let text = if cur == k { format!("\u{2713} {}", prefs::tr(label)) } else { prefs::tr(label).to_string() };
+                items.push(MItem::action(cmd, &text, cur != k));
+            }
+        }
+        let arrange = if prefs::get().widget_arrange { format!("\u{2713} {}", prefs::tr("Susun Otomatis")) } else { prefs::tr("Susun Otomatis").to_string() };
+        items.push(MItem::action(CMD_ARRANGE, &arrange, true));
+        items.push(MItem::action(CMD_EDIT, prefs::tr("Edit Widget\u{2026}"), true));
+        items.push(MItem::action(CMD_REMOVE, prefs::tr("Hapus Widget"), true));
         self.menu_for = Some(i);
         let comp = self.comp.clone();
         if let (Some(m), Some(g)) = (self.menu.as_mut(), self.gfx.as_ref()) {
@@ -936,8 +1135,8 @@ impl Mgr {
         let mut glass = prefs::glass((gw, gh), 26.0 * d, prefs::Role::Themed);
         glass.blur_sigma = glass.blur_sigma.max(22.0);
         let Ok(mut popup) = Popup::new_with(&self.comp, w!("AbraWidgetGallery"), Some(gallery_proc), WINDOW_EX_STYLE(0), glass, true) else { return };
-        let (sw, sh) = sys::screen_size();
-        let _ = popup.set_rect(((sw as f32 - gw) / 2.0) as i32, (sh as f32 - gh - 110.0 * d).max(40.0 * d) as i32, gw as i32, gh as i32);
+        let mon = self.mon;
+        let _ = popup.set_rect(mon.x + ((mon.w as f32 - gw) / 2.0) as i32, mon.y + (mon.h as f32 - gh - 110.0 * d).max(40.0 * d) as i32, gw as i32, gh as i32);
         let _ = popup.panel.set_radius(26.0 * d);
         self.gallery = Some(Gallery { popup, cat: None, query: String::new(), cards: vec![], cats: vec![], done: (0.0, 0.0, 0.0, 0.0), conts: vec![], hover: None, tracking: false, press: None, closing: false });
         self.refresh_gallery();
@@ -1000,10 +1199,11 @@ impl Mgr {
         let mut entries: Vec<(Option<Category>, &'static str, &'static str, [u8; 3])> = vec![(None, "Semua Widget", "\u{E71D}", [99, 99, 108])];
         for c in Category::ALL {
             let (gl, cc) = match c {
-                Category::Clock => ("\u{E917}", ORANGE),
+                Category::Clock => ("\u{E121}", ORANGE),
                 Category::Calendar => ("\u{E787}", RED),
                 Category::Battery => ("\u{E83F}", GREEN),
                 Category::System => ("\u{E950}", BLUE),
+                Category::Photo => ("\u{EB9F}", [175, 82, 222]),
             };
             entries.push((Some(c), c.title(), gl, cc));
         }
@@ -1121,6 +1321,9 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 T_TICK => {
                     with(|m| m.tick());
                 }
+                T_GUARD => {
+                    with(|m| m.guard());
+                }
                 T_REMOVE => {
                     with(|m| m.finish_remove());
                 }
@@ -1136,7 +1339,9 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         prefs::WM_PREFS => {
             with(|m| {
-                m.rebuild_all();
+                if !m.follow_monitor() {
+                    m.rebuild_all();
+                }
                 if m.gallery.is_some() {
                     m.refresh_gallery();
                 }
@@ -1153,6 +1358,11 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 match id {
                     CMD_EDIT => mg.open_gallery(),
                     CMD_REMOVE => mg.remove(i),
+                    CMD_IMAGE => mg.choose_image(i),
+                    CMD_ARRANGE => prefs::update(|s| s.widget_arrange = !s.widget_arrange),
+                    CMD_SIZE_S => mg.resize(i, Kind::PhotoSmall),
+                    CMD_SIZE_M => mg.resize(i, Kind::Photo),
+                    CMD_SIZE_L => mg.resize(i, Kind::PhotoLarge),
                     _ => {}
                 }
             });

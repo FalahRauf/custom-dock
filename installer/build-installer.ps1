@@ -1,5 +1,5 @@
 param(
-  [string]$Version = "0.0.0.1",
+  [string]$Version = "1.2.0",
   [switch]$NoBuild
 )
 $ErrorActionPreference = "Stop"
@@ -37,8 +37,10 @@ foreach ($f in $files) {
 $needles = @($env:USERNAME, $env:USERPROFILE, $root) | Where-Object { $_ -and $_.Length -ge 3 } | Select-Object -Unique
 foreach ($f in $files) {
   $bytes = [IO.File]::ReadAllBytes((Join-Path $Source $f))
-  $ascii = [Text.Encoding]::ASCII.GetString($bytes)
-  $wide = [Text.Encoding]::Unicode.GetString($bytes)
+  # Nama repo GitHub publik (untuk updater) memang harus ada; jangan dianggap nama user lokal.
+  $public = "FalahRauf/custom-dock"
+  $ascii = [Text.Encoding]::ASCII.GetString($bytes).Replace($public, "")
+  $wide = [Text.Encoding]::Unicode.GetString($bytes).Replace($public, "")
   foreach ($n in $needles) {
     if ($ascii.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $wide.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
       throw "Privacy check failed: $f still contains a local path or user name. Rebuild without -NoBuild."

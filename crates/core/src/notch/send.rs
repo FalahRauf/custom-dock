@@ -44,25 +44,29 @@ pub fn ascii_name(s: &str) -> String {
 }
 
 pub fn human_size(b: u64, en: bool) -> String {
+    human_size_lang(b, if en { crate::i18n::Lang::En } else { crate::i18n::Lang::Id })
+}
+
+pub fn human_size_lang(b: u64, lang: crate::i18n::Lang) -> String {
     let f = b as f64;
     let (v, unit) = if f < 1000.0 * 1000.0 { (f / 1000.0, "KB") } else if f < 1e9 { (f / 1e6, "MB") } else { (f / 1e9, "GB") };
     let s = if v < 10.0 { format!("{v:.1}") } else { format!("{}", v.round() as u64) };
-    let s = if en { s } else { s.replace('.', ",") };
+    let s = if lang == crate::i18n::Lang::En { s } else { s.replace('.', ",") };
     format!("{s} {unit}")
 }
 
-pub fn page(token: &str, files: &[(String, u64)], en: bool) -> String {
-    let (title, hint, dl) = if en {
-        ("Sent from CustomDock", "Tap a file to save it to this phone.", "Download")
-    } else {
-        ("Dikirim dari CustomDock", "Ketuk berkas untuk menyimpannya ke HP ini.", "Unduh")
+pub fn page(token: &str, files: &[(String, u64)], lang: crate::i18n::Lang) -> String {
+    let (title, hint, dl) = match lang {
+        crate::i18n::Lang::Id => ("Dikirim dari CustomDock", "Ketuk berkas untuk menyimpannya ke HP ini.", "Unduh"),
+        crate::i18n::Lang::En => ("Sent from CustomDock", "Tap a file to save it to this phone.", "Download"),
+        crate::i18n::Lang::Es => ("Enviado desde CustomDock", "Toca un archivo para guardarlo en este teléfono.", "Descargar"),
     };
     let mut rows = String::new();
     for (i, (name, size)) in files.iter().enumerate() {
         rows.push_str(&format!(
             "<a class=\"f\" href=\"/{token}/f/{i}\" download><span class=\"n\">{}</span><span class=\"s\">{}</span><span class=\"b\">{dl}</span></a>\n",
             escape_html(name),
-            human_size(*size, en)
+            human_size_lang(*size, lang)
         ));
     }
     format!(
@@ -74,7 +78,7 @@ main{{max-width:560px;margin:0 auto;padding:28px 18px}}h1{{font-size:22px;margin
 .n{{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}}.s{{color:#9a9aa3;font-size:14px}}\
 .b{{background:#0a84ff;color:#fff;border-radius:999px;padding:7px 14px;font-weight:600;font-size:14px}}\
 </style></head><body><main><h1>{title}</h1><p>{hint}</p>\n{rows}</main></body></html>",
-        lang = if en { "en" } else { "id" }
+        lang = lang.key()
     )
 }
 
@@ -105,9 +109,11 @@ mod tests {
         assert_eq!(pct("foto ü.jpg"), "foto%20%C3%BC.jpg");
         assert_eq!(ascii_name("foto ü\".jpg"), "foto __.jpg");
         assert_eq!(ascii_name("日本"), "__");
-        let html = page("tok", &[("<x>.pdf".into(), 1_234_567)], false);
+        let html = page("tok", &[("<x>.pdf".into(), 1_234_567)], crate::i18n::Lang::Id);
         assert!(html.contains("&lt;x&gt;.pdf") && html.contains("/tok/f/0") && html.contains("1,2 MB"));
         assert!(!html.contains("<script"), "tanpa skrip");
+        assert!(page("tok", &[], crate::i18n::Lang::Es).contains("lang=\"es\""));
+        assert!(page("tok", &[], crate::i18n::Lang::Es).contains("Enviado desde CustomDock"));
     }
 
     #[test]

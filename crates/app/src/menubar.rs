@@ -303,7 +303,7 @@ fn create(comp: &Compositor) -> windows_core::Result<Box<Bar>> {
     let glass = prefs::apply(nacre_ui::glass::GlassParams::dark((10.0, 10.0), 0.0), &prefs::bar_look());
     let mut popup = Popup::new(comp, w!("AbraMenuBar"), Some(bar_proc), WINDOW_EX_STYLE(0), glass)?;
     let dpi = unsafe { GetDpiForWindow(popup.hwnd) }.max(96) as f32 / 96.0 * prefs::ui_scale();
-    let notch_h = services::notch().map(|(_, _, h)| h as f32 / dpi);
+    let notch_h = services::notch().map(|(_, _, h, _)| h as f32 / dpi);
     let h = (notch_h.unwrap_or(26.0) * dpi).round() as i32;
     let tier = {
         let c = sys::conditions();
@@ -324,10 +324,10 @@ fn create(comp: &Compositor) -> windows_core::Result<Box<Bar>> {
     let layer = comp.CreateContainerVisual()?;
     popup.content.Children()?.InsertAtTop(&layer)?;
     let gfx = Gfx::shared(comp)?;
-    let menu = Menu::new(comp, popup.hwnd, dpi, screen, tier)?;
+    let menu = Menu::new(comp, popup.hwnd, dpi, tier)?;
     if !ah_on() {
         popup.show();
-        shell::appbar::reserve_top(popup.hwnd, screen.0, h);
+        shell::appbar::reserve_top(popup.hwnd, nacre_core::display::Area::new(0, 0, screen.0, sys::screen_size().1), h);
     }
     unsafe {
         SetTimer(Some(popup.hwnd), T_CLOCK, time::ms_to_next_minute().max(200), None);
@@ -678,7 +678,7 @@ impl Bar {
             if v <= 0 {
                 shell::appbar::release_top();
             } else {
-                shell::appbar::reserve_top(self.popup.hwnd, self.screen.0, v);
+                shell::appbar::reserve_top(self.popup.hwnd, nacre_core::display::Area::new(0, 0, self.screen.0, sys::screen_size().1), v);
             }
         }
         if t >= 1.0 {
@@ -727,7 +727,7 @@ impl Bar {
             };
             let at = self.hover.unwrap_or(BATT);
             if self.tip.is_none() {
-                self.tip = crate::dock::tooltip::Tooltip::new(&self.comp, self.dpi, self.screen.0).ok();
+                self.tip = crate::dock::tooltip::Tooltip::new(&self.comp, self.dpi).ok();
             }
             let cx = self.rect_of(at).map(|(x, w)| (x + w / 2.0) as i32).unwrap_or(self.screen.0 - 80);
             let (top, comp, gfx) = (self.h, self.comp.clone(), self.gfx.clone());
@@ -1012,7 +1012,7 @@ impl Bar {
             left.clear();
         }
         let pill_w = right.iter().map(|i| i.width).sum::<f32>() + 2.0 * 12.0 * d;
-        let gap = if corner { None } else { services::notch().map(|(l, r, _)| Gap { left: l as f32, right: r as f32 }) };
+        let gap = if corner { None } else { services::notch().map(|(l, r, _, _)| Gap { left: l as f32, right: r as f32 }) };
         let lay_w = if corner { pill_w } else { self.screen.0 as f32 };
         let (l, r) = lay::layout(lay_w, 6.0 * d, &left, &right, gap);
         self.left = l;
@@ -1034,7 +1034,7 @@ impl Bar {
         if self.corner.take().is_some() {
             self.h = 0;
         }
-        let want_h = services::notch().map(|(_, _, h)| h).unwrap_or((26.0 * d).round() as i32);
+        let want_h = services::notch().map(|(_, _, h, _)| h).unwrap_or((26.0 * d).round() as i32);
         if want_h != self.h {
             self.h = want_h;
             let _ = self.popup.set_rect(0, 0, self.screen.0, self.h);
@@ -1042,7 +1042,7 @@ impl Bar {
             self.apply_bg();
             if self.ah_shown && !ah_on() {
                 self.ah_res = self.h;
-                shell::appbar::reserve_top(self.popup.hwnd, self.screen.0, self.h);
+                shell::appbar::reserve_top(self.popup.hwnd, nacre_core::display::Area::new(0, 0, self.screen.0, sys::screen_size().1), self.h);
             }
         }
     }
@@ -1110,12 +1110,13 @@ impl Bar {
         let n = time::local_now();
         let lang = prefs::get().lang;
         let wd = nacre_core::island::calendar::weekday(n.year, n.month, n.day) as usize;
-        let days = nacre_core::i18n::weekday_labels(lang, false, nacre_core::island::calendar::weekday_labels(false));
+        let days = nacre_core::i18n::weekday_labels(lang, false, nacre_core::island::calendar::weekday_labels(lang, false));
         let months_en = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         let months_id = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"];
         let mon = match lang {
             nacre_core::i18n::Lang::En => months_en[(n.month - 1) as usize % 12],
             nacre_core::i18n::Lang::Id => months_id[(n.month - 1) as usize % 12],
+            nacre_core::i18n::Lang::Es => ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"][(n.month - 1) as usize % 12],
         };
         let time = if prefs::get().clock_24h {
             format!("{:02}.{:02}", n.hour, n.minute)
@@ -1126,6 +1127,7 @@ impl Bar {
         match lang {
             nacre_core::i18n::Lang::En => format!("{} {} {}  {}", days[wd % 7], mon, n.day, time),
             nacre_core::i18n::Lang::Id => format!("{} {} {}  {}", days[wd % 7], n.day, mon, time),
+            nacre_core::i18n::Lang::Es => format!("{} {} {}  {}", days[wd % 7], n.day, mon, time),
         }
     }
 
@@ -2149,7 +2151,7 @@ fn appbar_async(hwnd: isize, screen_w: i32, h: i32) {
                 if h <= 0 {
                     shell::appbar::release_top();
                 } else {
-                    shell::appbar::reserve_top(HWND(hw as *mut _), w, h);
+                    shell::appbar::reserve_top(HWND(hw as *mut _), nacre_core::display::Area::new(0, 0, w, sys::screen_size().1), h);
                 }
             }
         });
@@ -2203,7 +2205,7 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let hit = b.flyout_hit(x, y).filter(|(i, _, _)| !i.tip.trim().is_empty());
                 if let Some((icon, cx, s)) = hit {
                     if b.tip.is_none() {
-                        b.tip = crate::dock::tooltip::Tooltip::new(&b.comp, b.dpi, b.screen.0).ok();
+                        b.tip = crate::dock::tooltip::Tooltip::new(&b.comp, b.dpi).ok();
                     }
                     let (comp, gfx) = (b.comp.clone(), b.gfx.clone());
                     let label = icon.tip.lines().next().unwrap_or("").to_string();

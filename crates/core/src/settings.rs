@@ -1,5 +1,69 @@
+use crate::display::Screen;
+use crate::theme::{FontChoice, Preset, VisStyle};
+use crate::notch::glance::{Capsule, Decor, Layout};
 use crate::i18n::Lang;
 use crate::visibility::policy::Mode;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reveal {
+    #[default]
+    Quick,
+    Calm,
+}
+
+impl Reveal {
+    pub const ALL: [Reveal; 2] = [Reveal::Quick, Reveal::Calm];
+
+    pub fn parse(s: &str) -> Option<Reveal> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "quick" | "cepat" | "fast" | "sensitive" => Some(Reveal::Quick),
+            "calm" | "santai" | "relaxed" | "delay" => Some(Reveal::Calm),
+            _ => None,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Reveal::Quick => "quick",
+            Reveal::Calm => "calm",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Reveal::Quick => "Cepat",
+            Reveal::Calm => "Santai",
+        }
+    }
+
+    pub fn deck_ms(self) -> u32 {
+        match self {
+            Reveal::Quick => 200,
+            Reveal::Calm => 550,
+        }
+    }
+
+    pub fn rail_ms(self) -> u32 {
+        match self {
+            Reveal::Quick => 150,
+            Reveal::Calm => 500,
+        }
+    }
+
+    pub fn visor_edge_ms(self) -> u32 {
+        match self {
+            Reveal::Quick => 200,
+            Reveal::Calm => 500,
+        }
+    }
+
+    pub fn visor_open_ms(self) -> u32 {
+        match self {
+            Reveal::Quick => 180,
+            Reveal::Calm => 450,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Behavior {
@@ -287,6 +351,7 @@ pub struct Settings {
     pub rail_transparency: u8,
     pub volume_hud: bool,
     pub rail_corner: bool,
+    pub widget_arrange: bool,
     pub menubar_glass: bool,
     pub menubar_material: bool,
     pub menubar_style: BarStyle,
@@ -326,6 +391,35 @@ pub struct Settings {
     pub notch_island: bool,
     pub widget_style: u8,
     pub battery_pct: u8,
+    pub rail: Behavior,
+    pub dock_reveal: Reveal,
+    pub rail_reveal: Reveal,
+    pub notch_reveal: Reveal,
+    pub notch_scale: u8,
+    pub island_gap: u8,
+    pub update_check: bool,
+    pub notch_glow: bool,
+    pub pill_devices: bool,
+    pub pill_notices: bool,
+    pub pill_reminders: bool,
+    pub todo_hotkey: bool,
+    pub deck_screen: Screen,
+    pub rail_screen: Screen,
+    pub notch_screen: Screen,
+    pub widget_screen: Screen,
+    pub preset: Preset,
+    pub visualizer: VisStyle,
+    pub font: FontChoice,
+    pub reduce_motion: bool,
+    pub focus_cat: u8,
+    pub focus_mins: [u8; crate::focus::CATS],
+    pub break_mins: [u8; crate::focus::CATS],
+    pub focus_name: ShortText,
+    pub capsule: Capsule,
+    pub capsule_layout: Layout,
+    pub capsule_decor: Decor,
+    pub accent_rgb: Option<[u8; 3]>,
+    pub meeting_companion: bool,
 }
 
 impl Default for Settings {
@@ -362,6 +456,7 @@ impl Default for Settings {
             rail_transparency: 55,
             volume_hud: true,
             rail_corner: false,
+            widget_arrange: true,
             menubar_glass: false,
             menubar_material: true,
             menubar_style: BarStyle::Dark,
@@ -379,7 +474,7 @@ impl Default for Settings {
             stage_titles: true,
             hide_desktop_icons: true,
             dock_plates: true,
-            above_fullscreen: true,
+            above_fullscreen: false,
             clipboard_history: true,
             icon_style: IconStyle::Default,
             icon_tint: 0,
@@ -401,6 +496,35 @@ impl Default for Settings {
             notch_island: false,
             widget_style: 0,
             battery_pct: 2,
+            rail: Behavior::Fixed,
+            dock_reveal: Reveal::Quick,
+            rail_reveal: Reveal::Quick,
+            notch_reveal: Reveal::Quick,
+            notch_scale: 100,
+            island_gap: 7,
+            update_check: true,
+            notch_glow: true,
+            pill_devices: true,
+            pill_notices: false,
+            pill_reminders: true,
+            todo_hotkey: true,
+            deck_screen: Screen::Primary,
+            rail_screen: Screen::Primary,
+            notch_screen: Screen::Primary,
+            widget_screen: Screen::Primary,
+            preset: Preset::Default,
+            visualizer: VisStyle::Bars,
+            font: FontChoice::Inter,
+            reduce_motion: false,
+            focus_cat: 0,
+            focus_mins: crate::focus::DEFAULT_FOCUS,
+            break_mins: crate::focus::DEFAULT_BREAK,
+            focus_name: ShortText::EMPTY,
+            meeting_companion: true,
+            capsule: Capsule::default(),
+            capsule_layout: Layout::Rotate,
+            capsule_decor: Decor::None,
+            accent_rgb: None,
         }
     }
 }
@@ -524,7 +648,7 @@ impl Settings {
                         s.clipboard_history = b;
                     }
                 }
-                "above_fullscreen" => {
+                "over_fullscreen" | "above_fullscreen" => {
                     if let Some(b) = parse_bool(v) {
                         s.above_fullscreen = b;
                     }
@@ -586,6 +710,11 @@ impl Settings {
                         s.rail_blur = n.min(100);
                     }
                 }
+                "widget_arrange" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.widget_arrange = b;
+                    }
+                }
                 "rail_corner" => {
                     if let Some(b) = parse_bool(v) {
                         s.rail_corner = b;
@@ -639,6 +768,35 @@ impl Settings {
                 }
                 "widget_style" => s.widget_style = v.parse::<u8>().map(|n| n.min(1)).unwrap_or(s.widget_style),
                 "battery_pct" => s.battery_pct = v.parse::<u8>().map(|n| n.min(2)).unwrap_or(s.battery_pct),
+                "rail" => s.rail = Behavior::parse(v).unwrap_or(s.rail),
+                "dock_reveal" => s.dock_reveal = Reveal::parse(v).unwrap_or(s.dock_reveal),
+                "rail_reveal" => s.rail_reveal = Reveal::parse(v).unwrap_or(s.rail_reveal),
+                "notch_reveal" => s.notch_reveal = Reveal::parse(v).unwrap_or(s.notch_reveal),
+                "notch_scale" => s.notch_scale = v.trim_end_matches('%').parse::<u16>().map(|n| n.clamp(80, 130) as u8).unwrap_or(s.notch_scale),
+                "island_gap" => s.island_gap = v.parse::<u16>().map(|n| n.min(40) as u8).unwrap_or(s.island_gap),
+                "update_check" => s.update_check = parse_bool(v).unwrap_or(s.update_check),
+                "notch_glow" => s.notch_glow = parse_bool(v).unwrap_or(s.notch_glow),
+                "pill_devices" => s.pill_devices = parse_bool(v).unwrap_or(s.pill_devices),
+                "pill_notices" => s.pill_notices = parse_bool(v).unwrap_or(s.pill_notices),
+                "pill_reminders" => s.pill_reminders = parse_bool(v).unwrap_or(s.pill_reminders),
+                "todo_hotkey" => s.todo_hotkey = parse_bool(v).unwrap_or(s.todo_hotkey),
+                "deck_screen" => s.deck_screen = Screen::parse(v).unwrap_or(s.deck_screen),
+                "rail_screen" => s.rail_screen = Screen::parse(v).unwrap_or(s.rail_screen),
+                "notch_screen" => s.notch_screen = Screen::parse(v).unwrap_or(s.notch_screen),
+                "widget_screen" => s.widget_screen = Screen::parse(v).unwrap_or(s.widget_screen),
+                "preset" => s.preset = Preset::parse(v).unwrap_or(s.preset),
+                "visualizer" => s.visualizer = VisStyle::parse(v).unwrap_or(s.visualizer),
+                "font" => s.font = FontChoice::parse(v).unwrap_or(s.font),
+                "reduce_motion" => s.reduce_motion = parse_bool(v).unwrap_or(s.reduce_motion),
+                "focus_cat" => s.focus_cat = v.parse::<u8>().ok().filter(|c| (*c as usize) < crate::focus::CATS).unwrap_or(s.focus_cat),
+                "focus_mins" => s.focus_mins = crate::focus::parse_list(v, s.focus_mins, false),
+                "break_mins" => s.break_mins = crate::focus::parse_list(v, s.break_mins, true),
+                "focus_name" => s.focus_name = ShortText::new(v),
+                "meeting_companion" => s.meeting_companion = parse_bool(v).unwrap_or(s.meeting_companion),
+                "capsule" => s.capsule = Capsule::parse(v),
+                "capsule_layout" => s.capsule_layout = Layout::parse(v).unwrap_or(s.capsule_layout),
+                "capsule_decor" => s.capsule_decor = Decor::parse(v).unwrap_or(s.capsule_decor),
+                "accent_rgb" => s.accent_rgb = parse_hex(v),
                 "autostart" => {
                     if let Some(b) = parse_bool(v) {
                         s.autostart = b;
@@ -655,7 +813,7 @@ impl Settings {
 
     pub fn serialize(&self) -> String {
         format!(
-            "# ABRA settings\ntakeover={}\ndock={}\nnotch={}\nblur={}\nstyle={}\ntransparency={}\ntheme={}\nlang={}\ndock_material={}\ndock_round={}\nnotch_material={}\nnotch_round={}\nautostart={}\ndock_size={}\ndock_gap={}\ndock_zoom={}\ndock_margin={}\nanim={}\nrefraction={}\ndock_enabled={}\nnotch_enabled={}\nnotch_hover_open={}\nwin_shadow={}\nmenubar={}\nclock_24h={}\nmenubar_glass={}\nhot_tl={}\nhot_tr={}\nhot_bl={}\nhot_br={}\nstage={}\nswitcher={}\nstage_right={}\nstage_size={}\nstage_gap={}\nstage_count={}\nstage_speed={}\nstage_desktop_click={}\nstage_media={}\nstage_icons={}\nstage_titles={}\nhide_desktop_icons={}\nmenubar_style={}\ndock_plates={}\nabove_fullscreen={}\nclipboard_history={}\nicon_style={}\nicon_tint={}\naccent={}\nmac_shortcuts={}\ndownloads_stack={}\nrecent_apps={}\nicon_pack={}\nmenubar_material={}\nicon_variant={}\nmin_effect={}\nnotch_idle={}\ngreet_name={}\ngreet_text={}\nlyrics_compact={}\nlyrics_online={}\nnotch_downloads={}\nnotch_send={}\nui_scale={}\nnotch_island={}\nwidget_style={}\nbattery_pct={}\nmenubar_autohide={}\nmenubar_smart_hide={}\nrail_blur={}\nrail_transparency={}\nvolume_hud={}\nrail_corner={}\n",
+            "# ABRA settings\ntakeover={}\ndock={}\nnotch={}\nblur={}\nstyle={}\ntransparency={}\ntheme={}\nlang={}\ndock_material={}\ndock_round={}\nnotch_material={}\nnotch_round={}\nautostart={}\ndock_size={}\ndock_gap={}\ndock_zoom={}\ndock_margin={}\nanim={}\nrefraction={}\ndock_enabled={}\nnotch_enabled={}\nnotch_hover_open={}\nwin_shadow={}\nmenubar={}\nclock_24h={}\nmenubar_glass={}\nhot_tl={}\nhot_tr={}\nhot_bl={}\nhot_br={}\nstage={}\nswitcher={}\nstage_right={}\nstage_size={}\nstage_gap={}\nstage_count={}\nstage_speed={}\nstage_desktop_click={}\nstage_media={}\nstage_icons={}\nstage_titles={}\nhide_desktop_icons={}\nmenubar_style={}\ndock_plates={}\nover_fullscreen={}\nclipboard_history={}\nicon_style={}\nicon_tint={}\naccent={}\nmac_shortcuts={}\ndownloads_stack={}\nrecent_apps={}\nicon_pack={}\nmenubar_material={}\nicon_variant={}\nmin_effect={}\nnotch_idle={}\ngreet_name={}\ngreet_text={}\nlyrics_compact={}\nlyrics_online={}\nnotch_downloads={}\nnotch_send={}\nui_scale={}\nnotch_island={}\nwidget_style={}\nbattery_pct={}\nrail={}\nnotch_scale={}\nisland_gap={}\nupdate_check={}\nnotch_glow={}\npill_devices={}\npill_notices={}\npill_reminders={}\ntodo_hotkey={}\ndeck_screen={}\nrail_screen={}\nnotch_screen={}\nwidget_screen={}\npreset={}\nvisualizer={}\nfont={}\nreduce_motion={}\nfocus_cat={}\nfocus_mins={}\nbreak_mins={}\nfocus_name={}\nmeeting_companion={}\ncapsule={}\ncapsule_layout={}\ncapsule_decor={}\naccent_rgb={}\ndock_reveal={}\nrail_reveal={}\nnotch_reveal={}\nmenubar_autohide={}\nmenubar_smart_hide={}\nrail_blur={}\nrail_transparency={}\nvolume_hud={}\nrail_corner={}\nwidget_arrange={}\n",
             self.takeover,
             self.dock.key(),
             self.notch.key(),
@@ -723,14 +881,57 @@ impl Settings {
             self.notch_island,
             self.widget_style,
             self.battery_pct,
+            self.rail.key(),
+            self.notch_scale,
+            self.island_gap,
+            self.update_check,
+            self.notch_glow,
+            self.pill_devices,
+            self.pill_notices,
+            self.pill_reminders,
+            self.todo_hotkey,
+            self.deck_screen.key(),
+            self.rail_screen.key(),
+            self.notch_screen.key(),
+            self.widget_screen.key(),
+            self.preset.key(),
+            self.visualizer.key(),
+            self.font.key(),
+            self.reduce_motion,
+            self.focus_cat,
+            crate::focus::list_text(self.focus_mins),
+            crate::focus::list_text(self.break_mins),
+            self.focus_name.as_str(),
+            self.meeting_companion,
+            self.capsule.text(),
+            self.capsule_layout.key(),
+            self.capsule_decor.key(),
+            self.accent_rgb.map(hex).unwrap_or_default(),
+            self.dock_reveal.key(),
+            self.rail_reveal.key(),
+            self.notch_reveal.key(),
             self.menubar_autohide,
             self.menubar_smart_hide,
             self.rail_blur,
             self.rail_transparency,
             self.volume_hud,
-            self.rail_corner
+            self.rail_corner,
+            self.widget_arrange
         )
     }
+}
+
+pub fn parse_hex(v: &str) -> Option<[u8; 3]> {
+    let h = v.trim().strip_prefix('#')?;
+    if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let b = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
+    Some([b(0)?, b(2)?, b(4)?])
+}
+
+pub fn hex(c: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
 }
 
 fn parse_bool(v: &str) -> Option<bool> {
@@ -820,7 +1021,9 @@ pub fn look(s: &Settings, system_dark: bool, material: Material) -> Look {
         saturation = 1.8;
         highlight = 1.0;
     }
-    Look { dark, blur_sigma, saturation, tint: [a.round() as u8, tr, tg, tb], rim, solid, highlight, fg, liquify }
+    let mut l = Look { dark, blur_sigma, saturation, tint: [a.round() as u8, tr, tg, tb], rim, solid, highlight, fg, liquify };
+    crate::theme::tune(&mut l, s.preset);
+    l
 }
 
 pub fn bar_look(s: &Settings, system_dark: bool) -> Look {
@@ -950,9 +1153,9 @@ dock_margin=900");
 
     #[test]
     fn notch_greeting_settings_round_trip() {
-        let s = Settings::parse("notch_idle=1\ngreet_name=  Rani =)  \ngreet_text=Semangat, \u{1F680}!\n");
+        let s = Settings::parse("notch_idle=1\ngreet_name=  Kreativa =)  \ngreet_text=Semangat, \u{1F680}!\n");
         assert_eq!(s.notch_idle, 1);
-        assert_eq!(s.greet_name.as_str(), "Rani =)");
+        assert_eq!(s.greet_name.as_str(), "Kreativa =)");
         let again = Settings::parse(&s.serialize());
         assert_eq!((again.notch_idle, again.greet_name, again.greet_text), (1, s.greet_name, s.greet_text));
         assert_eq!(Settings::default().notch_idle, 0);
@@ -1019,5 +1222,70 @@ menubar_material=true
         assert_eq!(Settings::parse(&Settings::parse("battery_pct=2").serialize()).battery_pct, 2);
         assert_eq!(Settings::parse("battery_pct=9").battery_pct, 2);
         assert_eq!(Settings::default().battery_pct, 2);
+        let r = Settings::parse(&Settings::parse("rail=smart\nnotch_scale=120%\nisland_gap=18\n").serialize());
+        assert_eq!((r.rail, r.notch_scale, r.island_gap), (Behavior::Smart, 120, 18));
+        assert_eq!((Settings::parse("notch_scale=300").notch_scale, Settings::parse("island_gap=99").island_gap), (130, 40));
+        assert_eq!((Settings::default().rail, Settings::default().notch_scale, Settings::default().island_gap), (Behavior::Fixed, 100, 7));
+        let d = Settings::default();
+        assert_eq!((d.update_check, d.notch_glow, d.pill_devices, d.pill_notices, d.pill_reminders, d.todo_hotkey), (true, true, true, false, true, true));
+        let f = Settings::parse(&Settings::parse("update_check=0\nnotch_glow=0\npill_devices=0\npill_notices=1\npill_reminders=0\ntodo_hotkey=0\n").serialize());
+        assert_eq!((f.update_check, f.notch_glow, f.pill_devices, f.pill_notices, f.pill_reminders, f.todo_hotkey), (false, false, false, true, false, false));
+    }
+
+    #[test]
+    fn screen_choices_default_to_primary_and_round_trip() {
+        let d = Settings::default();
+        assert_eq!((d.deck_screen, d.rail_screen, d.notch_screen, d.widget_screen), (Screen::Primary, Screen::Primary, Screen::Primary, Screen::Primary));
+        let f = Settings::parse(&Settings::parse("deck_screen=2\nrail_screen=1\nnotch_screen=primary\nwidget_screen=3\n").serialize());
+        assert_eq!((f.deck_screen, f.rail_screen, f.notch_screen, f.widget_screen), (Screen::Nth(2), Screen::Nth(1), Screen::Primary, Screen::Nth(3)));
+        assert_eq!(Settings::parse("deck_screen=9\n").deck_screen, Screen::Primary);
+    }
+
+    #[test]
+    fn appearance_settings_round_trip() {
+        let d = Settings::default();
+        assert_eq!((d.preset, d.visualizer, d.font, d.reduce_motion), (Preset::Default, VisStyle::Bars, FontChoice::Inter, false));
+        let f = Settings::parse(&Settings::parse("preset=neon\nvisualizer=wave_\nvisualizer=dots\nfont=mono\nreduce_motion=1\n").serialize());
+        assert_eq!((f.preset, f.visualizer, f.font, f.reduce_motion), (Preset::Neon, VisStyle::Dots, FontChoice::Mono, true));
+    }
+
+    #[test]
+    fn focus_settings_round_trip() {
+        let d = Settings::default();
+        assert_eq!((d.focus_cat, d.focus_mins, d.break_mins, d.focus_name.as_str()), (0, crate::focus::DEFAULT_FOCUS, crate::focus::DEFAULT_BREAK, ""));
+        let f = Settings::parse(&Settings::parse("focus_cat=3\nfocus_mins=15,45,20,90\nbreak_mins=0,5,5,15\nfocus_name=Ngoding ABRA\n").serialize());
+        assert_eq!((f.focus_cat, f.focus_mins, f.break_mins, f.focus_name.as_str()), (3, [15, 45, 20, 90], [0, 5, 5, 15], "Ngoding ABRA"));
+        assert_eq!(Settings::parse("focus_cat=9\n").focus_cat, 0);
+    }
+
+    #[test]
+    fn reveal_modes_round_trip_and_calm_is_always_slower() {
+        let d = Settings::default();
+        assert_eq!((d.dock_reveal, d.rail_reveal, d.notch_reveal), (Reveal::Quick, Reveal::Quick, Reveal::Quick));
+        let f = Settings::parse(&Settings::parse("dock_reveal=santai\nrail_reveal=calm\nnotch_reveal=cepat\n").serialize());
+        assert_eq!((f.dock_reveal, f.rail_reveal, f.notch_reveal), (Reveal::Calm, Reveal::Calm, Reveal::Quick));
+        assert_eq!(Settings::parse("dock_reveal=999\n").dock_reveal, Reveal::Quick);
+        for r in Reveal::ALL {
+            assert_eq!(Reveal::parse(r.key()), Some(r));
+        }
+        let (q, c) = (Reveal::Quick, Reveal::Calm);
+        assert!(c.deck_ms() >= q.deck_ms() + 250 && c.rail_ms() >= q.rail_ms() + 250);
+        assert!(c.visor_edge_ms() > q.visor_edge_ms() && c.visor_open_ms() > q.visor_open_ms());
+        assert_eq!((q.deck_ms(), q.rail_ms(), q.visor_edge_ms()), (200, 150, 200), "Cepat sama dengan perilaku lama");
+        assert!(q.visor_open_ms() < 300, "Cepat membuka Visor lebih cepat dari 300 ms lama");
+    }
+
+    #[test]
+    fn capsule_settings_round_trip() {
+        let d = Settings::default();
+        assert_eq!((d.capsule, d.capsule_layout, d.capsule_decor, d.accent_rgb), (Capsule::default(), Layout::Rotate, Decor::None, None));
+        assert_eq!(Settings::parse(&d.serialize()), d);
+        let f = Settings::parse(&Settings::parse("capsule=clock,system,agenda\ncapsule_layout=split\ncapsule_decor=edge\naccent_rgb=#7f77dd\n").serialize());
+        assert_eq!(f.capsule.text(), "clock,system,agenda");
+        assert_eq!((f.capsule_layout, f.capsule_decor, f.accent_rgb), (Layout::Split, Decor::Edge, Some([0x7F, 0x77, 0xDD])));
+        assert_eq!(Settings::parse(&Settings::parse("capsule=\n").serialize()).capsule.on, 0);
+        assert_eq!(Settings::parse("accent_rgb=#12345\n").accent_rgb, None);
+        assert_eq!(Settings::parse("accent_rgb=red\n").accent_rgb, None);
+        assert_eq!((parse_hex("#FFFFFF"), hex([1, 171, 255])), (Some([255, 255, 255]), "#01ABFF".to_string()));
     }
 }

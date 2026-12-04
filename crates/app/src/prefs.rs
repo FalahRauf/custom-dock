@@ -17,8 +17,15 @@ fn file() -> std::path::PathBuf {
     paths::config_dir().join("settings.cfg")
 }
 
+static LAUNCH_FONT: std::sync::OnceLock<nacre_core::theme::FontChoice> = std::sync::OnceLock::new();
+
+pub fn launch_font() -> nacre_core::theme::FontChoice {
+    LAUNCH_FONT.get().copied().unwrap_or_default()
+}
+
 pub fn init() {
     let s = std::fs::read_to_string(file()).map(|t| Settings::parse(&t)).unwrap_or_default();
+    let _ = LAUNCH_FONT.set(s.font);
     log::line("prefs", &format!("dimuat: {s:?}"));
     *CUR.lock().unwrap() = Some(s);
 }
@@ -119,7 +126,7 @@ pub fn glass(size: (f32, f32), radius: f32, role: Role) -> GlassParams {
 
 pub fn tr(src: &'static str) -> &'static str {
     let lang = get().lang;
-    if lang == nacre_core::i18n::Lang::En && !nacre_core::i18n::is_known(src) {
+    if lang != nacre_core::i18n::Lang::Id && !nacre_core::i18n::is_known(src) {
         note_missing(src);
     }
     nacre_core::i18n::tr(lang, src)
@@ -135,7 +142,11 @@ fn note_missing(src: &'static str) {
 }
 
 pub fn accent() -> [u8; 3] {
-    let a = get().accent;
+    let s = get();
+    if let Some(c) = s.accent_rgb {
+        return c;
+    }
+    let a = s.accent;
     if a == settings::ACCENT_MULTI {
         return nacre_platform::sys::accent_color().unwrap_or(settings::ACCENTS[0]);
     }

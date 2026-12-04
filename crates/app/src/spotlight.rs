@@ -23,7 +23,7 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_BACK, VK_DELETE, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
     VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -39,6 +39,28 @@ const T_REGION: usize = 2;
 const T_FINISH: usize = 9;
 const HOTKEY_ID: i32 = 0xAB01;
 const HOTKEY_APPS: i32 = 0xAB02;
+const HOTKEY_TASKS: i32 = 0xAB03;
+static TASKS_KEY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn sync_tasks_hotkey(hwnd: HWND) {
+    let want = prefs::get().todo_hotkey;
+    let have = TASKS_KEY.load(std::sync::atomic::Ordering::Relaxed);
+    if want == have {
+        return;
+    }
+    unsafe {
+        if want {
+            if RegisterHotKey(Some(hwnd), HOTKEY_TASKS, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x4E).is_ok() {
+                TASKS_KEY.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                log::line("spotlight", "Ctrl+Alt+N dipakai program lain; hot key Tugas tidak aktif");
+            }
+        } else {
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_TASKS);
+            TASKS_KEY.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
 const COLS: usize = 5;
 const FTYPES: [(&str, &[&str]); 4] = [
     ("Gambar", &["png", "jpg", "jpeg", "gif", "webp", "heic", "bmp", "svg", "tif", "tiff"]),
@@ -71,6 +93,9 @@ enum RKind {
     Action(usize),
     File,
     Clip,
+    ClipImage(u64, u32, u32),
+    TaskAdd,
+    Task(u32),
 }
 
 #[derive(Clone)]
@@ -92,6 +117,7 @@ enum HitKind {
     More,
     MoreItem,
     CopyRow(usize),
+    PinRow(usize),
     FType(usize),
 }
 
@@ -100,6 +126,7 @@ enum Run {
     Open(String),
     Action(&'static str),
     Copy(String),
+    CopyImage(u64),
 }
 
 struct Spot {
@@ -262,6 +289,8 @@ fn action_glyph(id: &str) -> (&'static str, [u8; 3]) {
         "calc" => ("\u{E8EF}", [255, 149, 0]),
         "taskmgr" => ("\u{E9D9}", [99, 99, 108]),
         "settings" => ("\u{E713}", [142, 142, 147]),
+        "qr" => ("\u{ED14}", [100, 210, 255]),
+        "pick" => ("\u{EF3C}", [175, 82, 222]),
         _ => ("\u{E74D}", [255, 69, 58]),
     }
 }
@@ -281,6 +310,7 @@ pub fn init(comp: &Compositor) -> windows_core::Result<()> {
         let h = hwnd.0 as isize;
         CTL.with(|c| *c.borrow_mut() = Some(Ctl { hwnd, comp: comp.clone() }));
         prefs::listen(hwnd);
+        sync_tasks_hotkey(hwnd);
         clipboard::set_enabled(prefs::get().clipboard_history);
         apps::refresh(move || {
             let _ = PostMessageW(Some(HWND(h as *mut _)), WM_APPS, WPARAM(0), LPARAM(0));
@@ -295,6 +325,7 @@ pub fn shutdown() {
             unsafe {
                 let _ = UnregisterHotKey(Some(ctl.hwnd), HOTKEY_ID);
                 let _ = UnregisterHotKey(Some(ctl.hwnd), HOTKEY_APPS);
+                let _ = UnregisterHotKey(Some(ctl.hwnd), HOTKEY_TASKS);
             }
         }
     });
@@ -370,17 +401,18 @@ fn finish_closing() {
 }
 
 fn create(comp: &Compositor, mode: Mode) -> windows_core::Result<Box<Spot>> {
-    let screen = sys::screen_size();
+    let mon = nacre_platform::monitors::under_cursor();
+    let screen = mon.area.size();
     let glass = prefs::glass((10.0, 10.0), 27.0, prefs::Role::Dock);
     let mut popup = Popup::new_with(comp, w!("AbraSpotlight"), Some(spot_proc), WINDOW_EX_STYLE(0), glass, true)?;
-    let dpi = unsafe { GetDpiForWindow(popup.hwnd) }.max(96) as f32 / 96.0;
+    let dpi = mon.scale();
     let tier = {
         let c = sys::conditions();
         if c.remote_session { nacre_ui::glass::Tier::Solid } else { nacre_ui::glass::Tier::Full }
     };
     let _ = popup.panel.set_tier(tier);
     let g = geo(dpi, screen);
-    popup.set_rect(g.win.0, g.win.1, g.win.2, g.win.3)?;
+    popup.set_rect(mon.area.x + g.win.0, mon.area.y + g.win.1, g.win.2, g.win.3)?;
     let idle: Rect = ((g.gw - g.ws) / 2.0, 0.0, g.ws, g.h);
     popup.panel.set_rect(idle.0, idle.1, idle.2, idle.3)?;
     popup.panel.set_radius(g.h / 2.0)?;
@@ -766,14 +798,54 @@ impl Spot {
                     }
                 }
             }
+            Mode::Tasks => {
+                let lang = crate::tasks::lang();
+                let now = crate::tasks::now();
+                if !q.is_empty() {
+                    let (text, due) = nacre_core::todo::parse(&q, now);
+                    let sub = match due {
+                        Some(d) => format!("{} \u{00B7} {}", prefs::tr("Pengingat"), nacre_core::todo::due_label_lang(d, now, lang)),
+                        None => prefs::tr("Tekan Enter untuk menambah").to_string(),
+                    };
+                    self.rows.push(Row { kind: RKind::TaskAdd, title: format!("{} \u{201C}{}\u{201D}", prefs::tr("Tambah"), text), sub, path: q.clone() });
+                }
+                let ql = q.to_lowercase();
+                let list = crate::tasks::snapshot();
+                for t in list.ordered() {
+                    if !ql.is_empty() && !t.text.to_lowercase().contains(&ql) {
+                        continue;
+                    }
+                    let mut sub = prefs::tr(if t.done { "Selesai" } else { "Belum selesai" }).to_string();
+                    if let Some(d) = t.due {
+                        sub = format!("{sub} \u{00B7} {}", nacre_core::todo::due_label_lang(d, now, lang));
+                    }
+                    self.rows.push(Row { kind: RKind::Task(t.id), title: t.text.clone(), sub, path: if t.done { "1".into() } else { String::new() } });
+                }
+            }
             Mode::Clipboard => {
                 let ql = q.to_lowercase();
-                for e in clipboard::history() {
-                    if ql.is_empty() || e.text.to_lowercase().contains(&ql) {
-                        let first = e.text.lines().next().unwrap_or("").trim().to_string();
-                        let sub = format!("{} \u{00B7} {} {}", prefs::tr("teks"), prefs::tr("Disalin"), clip_time(e.at));
-                        self.rows.push(Row { kind: RKind::Clip, title: first, sub, path: e.text.clone() });
-                    }
+                let matches = |e: &clipboard::Entry| ql.is_empty() || (e.image.is_none() && e.text.to_lowercase().contains(&ql)) || (e.image.is_some() && prefs::tr("gambar").to_lowercase().contains(&ql));
+                let pinned: Vec<clipboard::Entry> = clipboard::pins()
+                    .into_iter()
+                    .map(|p| match p {
+                        clipboard::Pin::Text(t) => clipboard::Entry { at: 0, text: t, image: None },
+                        clipboard::Pin::Image { id, w, h } => clipboard::Entry { at: 0, text: String::new(), image: Some((id, w, h)) },
+                    })
+                    .filter(|e| matches(e))
+                    .collect();
+                if !pinned.is_empty() {
+                    self.headers.push((0, prefs::tr("Disematkan").to_string()));
+                }
+                for e in &pinned {
+                    self.rows.push(clip_row(e, prefs::tr("Disematkan").to_string()));
+                }
+                let start = self.rows.len();
+                for e in clipboard::history().into_iter().filter(|e| matches(e) && !clipboard::is_pinned(e)) {
+                    let when = format!("{} {}", prefs::tr("Disalin"), clip_time(e.at));
+                    self.rows.push(clip_row(&e, when));
+                }
+                if !pinned.is_empty() && self.rows.len() > start {
+                    self.headers.push((start, prefs::tr("Terbaru").to_string()));
                 }
             }
         }
@@ -947,6 +1019,7 @@ impl Spot {
             Mode::Files => self.glyph(parent, "\u{E8B7}", cx, cy, size * 0.95, rgb, op),
             Mode::Actions => self.sym(parent, Sym::Windows, cx, cy, size, rgb, op),
             Mode::Clipboard => self.glyph(parent, "\u{E77F}", cx, cy, size * 0.95, rgb, op),
+            Mode::Tasks => self.sym(parent, Sym::Check, cx, cy, size, rgb, op),
         }
     }
 
@@ -1368,13 +1441,54 @@ impl Spot {
                     self.rect(area, (icx - ic / 2.0, icy - ic / 2.0, ic, ic), 8.0 * d, Color { A: 255, R: col[0], G: col[1], B: col[2] });
                     self.glyph(area, g, icx, icy, 17.0 * d, [255, 255, 255], 1.0);
                 }
-                RKind::Clip => {
-                    self.rect(area, (icx - ic * 0.36, icy - ic / 2.0, ic * 0.72, ic), 4.0 * d, Color { A: 240, R: 250, G: 250, B: 252 });
-                    self.glyph(area, "\u{E8A5}", icx, icy, 14.0 * d, [120, 120, 128], 1.0);
+                RKind::TaskAdd => {
+                    self.rect(area, (icx - ic / 2.0, icy - ic / 2.0, ic, ic), ic / 2.0, crate::prefs::accent_c(255));
+                    self.glyph(area, "\u{E710}", icx, icy, 15.0 * d, [255, 255, 255], 1.0);
+                }
+                RKind::Task(_) => {
+                    let done = row.path == "1";
+                    let r = ic * 0.36;
+                    if done {
+                        self.rect(area, (icx - r, icy - r, 2.0 * r, 2.0 * r), r, Color { A: 255, R: 48, G: 209, B: 88 });
+                        self.glyph(area, "\u{E73E}", icx, icy, 11.0 * d, [255, 255, 255], 1.0);
+                    } else {
+                        self.rect(area, (icx - r, icy - r, 2.0 * r, 2.0 * r), r, Color { A: 110, R: fg[0], G: fg[1], B: fg[2] });
+                        self.rect(area, (icx - r + 2.0 * d, icy - r + 2.0 * d, 2.0 * r - 4.0 * d, 2.0 * r - 4.0 * d), r - 2.0 * d, Color { A: 255, R: 40, G: 40, B: 44 });
+                    }
+                }
+                RKind::Clip => match nacre_core::clipstack::parse_color(&row.path) {
+                    Some(c) => {
+                        self.rect(area, (icx - ic / 2.0, icy - ic / 2.0, ic, ic), 8.0 * d, Color { A: 70, R: fg[0], G: fg[1], B: fg[2] });
+                        self.rect(area, (icx - ic / 2.0 + 1.5 * d, icy - ic / 2.0 + 1.5 * d, ic - 3.0 * d, ic - 3.0 * d), 7.0 * d, Color { A: 255, R: c[0], G: c[1], B: c[2] });
+                    }
+                    None => {
+                        self.rect(area, (icx - ic * 0.36, icy - ic / 2.0, ic * 0.72, ic), 4.0 * d, Color { A: 240, R: 250, G: 250, B: 252 });
+                        self.glyph(area, "\u{E8A5}", icx, icy, 14.0 * d, [120, 120, 128], 1.0);
+                    }
+                },
+                RKind::ClipImage(id, _, _) => {
+                    let key = format!("clip:{id}");
+                    if !self.thumb_surf.contains_key(&key) {
+                        if let Some(b) = clipboard::thumb(*id) {
+                            if let Ok(s) = self.gfx.surface_from_bgra(b.w, b.h, &b.bgra) {
+                                self.thumb_surf.insert(key.clone(), (s, b.w, b.h));
+                            }
+                        }
+                    }
+                    match self.thumb_surf.get(&key).cloned() {
+                        Some((s, tw, th)) => {
+                            let k = (ic * 1.25 / tw as f32).min(ic / th as f32);
+                            let (iw, ih) = (tw as f32 * k, th as f32 * k);
+                            self.rect(area, (icx - iw / 2.0 - 1.0 * d, icy - ih / 2.0 - 1.0 * d, iw + 2.0 * d, ih + 2.0 * d), 5.0 * d, Color { A: 60, R: fg[0], G: fg[1], B: fg[2] });
+                            self.sprite(area, &s, icx - iw / 2.0, icy - ih / 2.0, iw, ih, 1.0);
+                        }
+                        None => self.glyph(area, "\u{EB9F}", icx, icy, 16.0 * d, fg, 0.7),
+                    }
                 }
             }
             let tx = 22.0 * d + ic + 14.0 * d;
-            let max_w = w - tx - if matches!(row.kind, RKind::Clip) { 64.0 * d } else { 150.0 * d };
+            let clip_row = matches!(row.kind, RKind::Clip | RKind::ClipImage(..));
+            let max_w = w - tx - if clip_row { 96.0 * d } else { 150.0 * d };
             self.text(area, &row.title, tx, icy - 9.0 * d, (15.0 * d).round() as i32, 400, fg, 1.0, max_w);
             if !row.sub.is_empty() {
                 self.text(area, &row.sub, tx, icy + 11.0 * d, (12.0 * d).round() as i32, 400, fg, 0.55, max_w);
@@ -1389,11 +1503,20 @@ impl Spot {
                 self.rect(area, r, 6.0 * d, Color { A: if editing { 80 } else { 36 }, R: fg[0], G: fg[1], B: fg[2] });
                 self.text(area, &label, r.0 + 9.0 * d, icy, cpx, 500, fg, 0.75, cw);
             }
-            if matches!(row.kind, RKind::Clip) {
+            if clip_row {
                 let r: Rect = (w - 48.0 * d, icy - 13.0 * d, 26.0 * d, 26.0 * d);
                 self.rect(area, r, 13.0 * d, Color { A: 30, R: fg[0], G: fg[1], B: fg[2] });
                 self.glyph(area, "\u{E8C8}", r.0 + 13.0 * d, icy, 12.0 * d, fg, 0.8);
                 self.hits.push((r, HitKind::CopyRow(i)));
+                let pinned = row.sub == prefs::tr("Disematkan");
+                let pr: Rect = (w - 80.0 * d, icy - 13.0 * d, 26.0 * d, 26.0 * d);
+                if pinned {
+                    self.rect(area, pr, 13.0 * d, crate::prefs::accent_c(255));
+                } else {
+                    self.rect(area, pr, 13.0 * d, Color { A: 30, R: fg[0], G: fg[1], B: fg[2] });
+                }
+                self.glyph(area, if pinned { "\u{E77A}" } else { "\u{E718}" }, pr.0 + 13.0 * d, icy, 12.0 * d, if pinned { [255, 255, 255] } else { fg }, if pinned { 1.0 } else { 0.8 });
+                self.hits.push((pr, HitKind::PinRow(i)));
             }
             self.hits.push(((0.0, ry, w, row_h), HitKind::Row(i)));
             ry += row_h;
@@ -1407,6 +1530,25 @@ impl Spot {
             RKind::Calc => Run::Nothing,
             RKind::Action(i) => Run::Action(ACTIONS[i].id),
             RKind::Clip => Run::Copy(r.path),
+            RKind::ClipImage(id, _, _) => Run::CopyImage(id),
+            RKind::TaskAdd => {
+                crate::tasks::with(|l| l.add(&r.path, crate::tasks::now()));
+                crate::tasks::changed();
+                self.query.clear();
+                self.rebuild_rows();
+                self.render();
+                Run::Nothing
+            }
+            RKind::Task(id) => {
+                crate::tasks::with(|l| l.toggle(id));
+                crate::notch::dismiss_pill(&format!("todo:{id}"));
+                crate::tasks::changed();
+                let sel = self.sel;
+                self.rebuild_rows();
+                self.sel = sel.min(self.rows.len().saturating_sub(1));
+                self.render();
+                Run::Nothing
+            }
         }
     }
 
@@ -1477,6 +1619,18 @@ impl Spot {
     }
 }
 
+fn clip_row(e: &clipboard::Entry, sub_tail: String) -> Row {
+    match e.image {
+        Some((id, w, h)) => Row { kind: RKind::ClipImage(id, w, h), title: format!("{} {w}\u{00D7}{h}", prefs::tr("Gambar")), sub: if sub_tail == prefs::tr("Disematkan") { sub_tail } else { format!("{} \u{00B7} {sub_tail}", prefs::tr("gambar")) }, path: id.to_string() },
+        None => {
+            let first = e.text.lines().next().unwrap_or("").trim().to_string();
+            let kind = if nacre_core::clipstack::parse_color(&e.text).is_some() { prefs::tr("warna") } else { prefs::tr("teks") };
+            let sub = if sub_tail == prefs::tr("Disematkan") { sub_tail } else { format!("{kind} \u{00B7} {sub_tail}") };
+            Row { kind: RKind::Clip, title: first, sub, path: e.text.clone() }
+        }
+    }
+}
+
 fn clip_time(at: i64) -> String {
     let now_local = time::local_now();
     let now_secs = (now_local.hour * 3600 + now_local.minute * 60 + now_local.second) as i64;
@@ -1492,7 +1646,7 @@ fn clip_time(at: i64) -> String {
 
 fn run_action(id: &str) {
     match id {
-        "note" => launch::run("notepad.exe", ""),
+        "note" => launch::show("notepad.exe", ""),
         "timer" => launch::open("ms-clock:"),
         "email" => launch::open("mailto:"),
         "screenshot" => keys::chord(&[keys::WIN, keys::SHIFT, 0x53]),
@@ -1503,10 +1657,28 @@ fn run_action(id: &str) {
         }),
         "stage" => prefs::update(|s| s.stage = !s.stage),
         "mission" => crate::mission::toggle(),
-        "calc" => launch::run("calc.exe", ""),
-        "taskmgr" => launch::run("taskmgr.exe", ""),
+        "calc" => launch::show("calc.exe", ""),
+        "taskmgr" => launch::show("taskmgr.exe", ""),
         "settings" => launch::open("ms-settings:"),
         "clearclip" => clipboard::clear(),
+        "qr" => {
+            let text = clipboard::history().into_iter().find(|e| e.image.is_none()).map(|e| e.text).unwrap_or_default();
+            if !crate::notch::show_qr(&text) {
+                crate::notch::push_pill(nacre_core::notch::pills::Kind::Info, "qr", prefs::tr("Salin teks atau link dulu"), "", Some(5000));
+            }
+        }
+        "pick" => {
+            let (title, sub) = (prefs::tr("Warna disalin").to_string(), prefs::tr("Klik di mana saja untuk mengambil warna").to_string());
+            crate::notch::push_pill(nacre_core::notch::pills::Kind::Info, "pick", &sub, "", Some(4000));
+            nacre_platform::colorpick::pick(move |c| {
+                if let Some(rgb) = c {
+                    let hex = nacre_platform::colorpick::hex(rgb);
+                    clipboard::copy_text(&hex);
+                    crate::notch::push_pill(nacre_core::notch::pills::Kind::Info, &format!("color:{hex}"), &hex, &title, Some(6000));
+                }
+                crate::notch::dismiss_pill("pick");
+            });
+        }
         _ => {}
     }
 }
@@ -1519,6 +1691,9 @@ fn perform(r: Run) {
         Run::Copy(t) => {
             clipboard::copy_text(&t);
         }
+        Run::CopyImage(id) => {
+            clipboard::copy_image(id);
+        }
     }
 }
 
@@ -1527,6 +1702,10 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_HOTKEY => {
             if wp.0 as i32 == HOTKEY_APPS {
                 toggle_mode(Mode::Apps);
+            } else if wp.0 as i32 == HOTKEY_TASKS {
+                if !crate::notch::begin_task_entry() {
+                    toggle_mode(Mode::Tasks);
+                }
             } else {
                 toggle();
             }
@@ -1571,6 +1750,7 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         m if m == prefs::WM_PREFS => {
             clipboard::set_enabled(prefs::get().clipboard_history);
+            sync_tasks_hotkey(hwnd);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -1669,6 +1849,21 @@ unsafe extern "system" fn spot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         return;
                     }
                     s.move_sel(dx, dy);
+                });
+            } else if vk == VK_DELETE.0 {
+                with_spot(|s| {
+                    if s.mode != Mode::Tasks {
+                        return;
+                    }
+                    if let Some(RKind::Task(id)) = s.rows.get(s.sel).map(|r| r.kind.clone()) {
+                        crate::tasks::with(|l| l.remove(id));
+                        crate::notch::dismiss_pill(&format!("todo:{id}"));
+                        crate::tasks::changed();
+                        let sel = s.sel;
+                        s.rebuild_rows();
+                        s.sel = sel.min(s.rows.len().saturating_sub(1));
+                        s.render();
+                    }
                 });
             } else if vk == VK_RETURN.0 {
                 let run = with_spot(|s| {
@@ -1831,7 +2026,25 @@ unsafe extern "system" fn spot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         s.render();
                         Run::Nothing
                     }
-                    HitKind::CopyRow(i) => s.rows.get(i).map(|r| Run::Copy(r.path.clone())).unwrap_or(Run::Nothing),
+                    HitKind::CopyRow(i) => s.rows.get(i).map(|r| match r.kind {
+                        RKind::ClipImage(id, _, _) => Run::CopyImage(id),
+                        _ => Run::Copy(r.path.clone()),
+                    })
+                    .unwrap_or(Run::Nothing),
+                    HitKind::PinRow(i) => {
+                        if let Some(r) = s.rows.get(i).cloned() {
+                            let e = match r.kind {
+                                RKind::ClipImage(id, w, h) => clipboard::Entry { at: 0, text: String::new(), image: Some((id, w, h)) },
+                                _ => clipboard::Entry { at: 0, text: r.path.clone(), image: None },
+                            };
+                            clipboard::toggle_pin(&e);
+                            let sel = s.sel;
+                            s.rebuild_rows();
+                            s.sel = sel.min(s.rows.len().saturating_sub(1));
+                            s.render();
+                        }
+                        Run::Nothing
+                    }
                 }
             })
             .unwrap_or(Run::Nothing);

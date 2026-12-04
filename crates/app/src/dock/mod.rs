@@ -35,7 +35,6 @@ use windows::UI::Composition::{
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{Interface, HSTRING};
@@ -65,6 +64,10 @@ const TIMER_TRASH: usize = 111;
 const TIMER_REVEAL: usize = 112;
 const TIMER_RECHECK: usize = 113;
 const TIMER_RECHECK2: usize = 114;
+/// Penjaga: kalau WM_MOUSELEAVE terlewat, ikon bisa tetap membesar. Cek posisi kursor berkala.
+const TIMER_HOVERWATCH: usize = 115;
+/// Tinggi dock dari dasar layar (px), dipakai pop-up volume/kecerahan supaya muncul tepat di atas dock.
+pub static DOCK_RISE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 const TRASH_POLL_MS: u32 = 4000;
 const WM_DISPLAYCHANGE: u32 = 0x007E;
 const WM_DPICHANGED: u32 = 0x02E0;
@@ -145,6 +148,7 @@ pub struct Dock {
     dpi: f32,
     m: Metrics,
     screen: (i32, i32),
+    area: nacre_core::display::Area,
     win: (i32, i32),
     win_pos: (i32, i32),
     card_y: f32,
@@ -240,13 +244,23 @@ pub fn request_appbar_resync() {
     }
 }
 
+static PENDING_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static LAST_FG: AtomicIsize = AtomicIsize::new(0);
+
 fn on_windows_changed() {
     let h = DOCK_HWND.load(Ordering::Relaxed);
-    if h != 0 {
-        timer(HWND(h as *mut _), TIMER_WINDOWS, 120);
-        timer(HWND(h as *mut _), TIMER_RECHECK, 700);
-        timer(HWND(h as *mut _), TIMER_RECHECK2, 1600);
+    if h == 0 {
+        return;
     }
+    timer(HWND(h as *mut _), TIMER_RECHECK, 700);
+    timer(HWND(h as *mut _), TIMER_RECHECK2, 1600);
+    let fg = tracker::external_foreground();
+    let switched = LAST_FG.swap(fg, Ordering::Relaxed) != fg;
+    let mut g = PENDING_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let since = *g.get_or_insert_with(std::time::Instant::now);
+    drop(g);
+    let ms = nacre_core::visibility::settle::delay(since.elapsed().as_millis() as u64, switched);
+    timer(HWND(h as *mut _), TIMER_WINDOWS, ms as u32);
 }
 
 /// Klik di jendela aplikasi lain: kalau aplikasi itu fullscreen, Deck langsung turun.
@@ -297,6 +311,11 @@ pub fn cli_commands(hwnd: HWND, add: Option<String>, icon: Option<(String, Strin
     });
 }
 
+/// Jarak kiri/kanan di dalam dock, sebanding dengan ikon (seperti MyDockFinder).
+fn side_pad(m: &Metrics, dpi: f32) -> f32 {
+    (m.icon * 0.30).max(10.0 * dpi)
+}
+
 fn metrics_from_prefs(dpi: f32) -> Metrics {
     let s = crate::prefs::get();
     Metrics::custom(s.dock_size as f32, s.dock_gap as f32, s.dock_zoom as f32 / 100.0, dpi)
@@ -322,9 +341,11 @@ impl Dock {
                 0, 0, 400, 120,
                 None, None, Some(hi), None,
             )?;
-            let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0 * crate::prefs::ui_scale();
-            let screen = sys::screen_size();
+            let mon = nacre_platform::monitors::target(crate::prefs::get().deck_screen);
+            let dpi = mon.scale() * crate::prefs::ui_scale();
+            let screen = mon.area.size();
             let m = metrics_from_prefs(dpi);
+            let side0 = side_pad(&m, dpi);
 
             let surface = host.attach(hwnd, (400.0, 120.0))?;
             let stage = host.compositor.CreateContainerVisual()?;
@@ -332,6 +353,9 @@ impl Dock {
             let mut panel = GlassPanel::new(&host.compositor, &stage, crate::prefs::glass((10.0, 10.0), 22.0 * dpi * crate::prefs::round(crate::prefs::Role::Dock), crate::prefs::Role::Dock))?;
             let tier = opts.glass.unwrap_or_else(|| auto_tier(&sys::conditions()));
             panel.set_tier(tier)?;
+            if let Err(e) = panel.enable_bump(400.0, 120.0) {
+                log::line("dock", &format!("gembungan kaca gagal: {e}"));
+            }
             let content = host.compositor.CreateContainerVisual()?;
             stage.Children()?.InsertAtTop(&content)?;
 
@@ -376,6 +400,7 @@ impl Dock {
                 dpi,
                 m,
                 screen,
+                area: mon.area,
                 win: (400, 120),
                 win_pos: (0, 0),
                 card_y: 0.0,
@@ -385,7 +410,7 @@ impl Dock {
                 icon_px: px,
                 icon_y: 0.0,
                 dot_y: 0.0,
-                pad_side: 10.0 * dpi,
+                pad_side: side0,
                 opts,
                 pins,
                 pins_path,
@@ -457,13 +482,15 @@ impl Dock {
     fn compute_geometry(&mut self) {
         let d = self.dpi;
         let icon = self.m.icon;
-        let (pad_top, pad_bottom) = (12.0 * d, 18.0 * d);
+        // Jarak atas/bawah sebanding dengan ukuran ikon supaya ikon terlihat "pas" di dalam dock.
+        let (pad_top, pad_bottom) = ((icon * 0.26).max(6.0 * d), (icon * 0.36).max(10.0 * d));
         let margin = crate::prefs::get().dock_margin as f32 * d;
         self.margin = margin;
         self.card_h = pad_top + icon + pad_bottom;
         let headroom = icon * (self.m.max_scale - 1.0) + 6.0 * d;
         let win_h = (margin + self.card_h + headroom).ceil();
         self.card_y = win_h - margin - self.card_h;
+        DOCK_RISE.store((margin + self.card_h).round() as i32, Ordering::Relaxed);
         self.icon_y = self.card_y + pad_top;
         self.dot_y = self.icon_y + icon + (pad_bottom - 4.0 * d) / 2.0 + 1.0 * d;
         self.win.1 = win_h as i32;
@@ -487,11 +514,12 @@ impl Dock {
         let need = self.max_content_width() + 2.0 * self.pad_side + 40.0 * self.dpi;
         let w = (need.ceil() as i32).clamp(200, self.screen.0);
         self.win.0 = w;
-        self.win_pos = ((self.screen.0 - w) / 2, self.screen.1 - self.win.1);
+        self.win_pos = (self.area.x + (self.screen.0 - w) / 2, self.area.y + self.screen.1 - self.win.1);
         unsafe {
             let _ = SetWindowPos(self.hwnd, None, self.win_pos.0, self.win_pos.1, w, self.win.1, SWP_NOACTIVATE | SWP_NOZORDER);
         }
         let _ = self._surface.root.SetSize(windows_numerics::Vector2 { X: w as f32, Y: self.win.1 as f32 });
+        let _ = self.panel.set_canvas(w as f32, self.win.1 as f32);
         self.place_strip();
         log::line(
             "dock",
@@ -500,9 +528,10 @@ impl Dock {
     }
 
     fn on_reconfigure(&mut self) {
-        let screen = sys::screen_size();
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0 * crate::prefs::ui_scale();
-        if screen == self.screen && (dpi - self.dpi).abs() < 0.01 {
+        let mon = nacre_platform::monitors::target(crate::prefs::get().deck_screen);
+        let screen = mon.area.size();
+        let dpi = mon.scale() * crate::prefs::ui_scale();
+        if mon.area == self.area && (dpi - self.dpi).abs() < 0.01 {
             return;
         }
         log::line("dock", &format!("reconfigurasi {}x{}@{} → {}x{}@{}", self.screen.0, self.screen.1, self.dpi, screen.0, screen.1, dpi));
@@ -510,9 +539,10 @@ impl Dock {
         self.tooltip = None;
         self.preview = None;
         self.screen = screen;
+        self.area = mon.area;
         self.dpi = dpi;
         self.m = metrics_from_prefs(dpi);
-        self.pad_side = 10.0 * dpi;
+        self.pad_side = side_pad(&self.m, dpi);
         self.compute_geometry();
         let _ = self.panel.set_radius(22.0 * dpi * crate::prefs::round(crate::prefs::Role::Dock));
         self.last_card = (0.0, 0.0, 0.0, 0.0);
@@ -535,6 +565,7 @@ impl Dock {
         }
         self.hide_popups();
         self.m = m;
+        self.pad_side = side_pad(&m, self.dpi);
         let px = ((m.icon * m.max_scale * 1.15) as i32).clamp(64, 256);
         if px != self.icon_px {
             self.icon_px = px;
@@ -561,7 +592,7 @@ impl Dock {
         }
         let d = self.dpi;
         let strip = (self.margin + self.card_h + 4.0 * d).ceil() as i32;
-        let r = nacre_platform::shell::appbar::reserve_bottom(self.hwnd, self.screen.0, self.screen.1, strip);
+        let r = nacre_platform::shell::appbar::reserve_bottom(self.hwnd, self.area, strip);
         log::line("appbar", &format!("strip={strip} hasil={r:?}"));
     }
 
@@ -596,7 +627,7 @@ impl Dock {
 
     fn place_strip(&self) {
         if let Some(s) = &self.strip {
-            s.place(self.win_pos.0, self.screen.1 - 2, self.win.0, 2);
+            s.place(self.win_pos.0, self.area.bottom() - 2, self.win.0, 2);
         }
     }
 
@@ -663,6 +694,8 @@ impl Dock {
     }
 
     pub fn refresh_windows(&mut self) {
+        kill(self.hwnd, TIMER_WINDOWS);
+        *PENDING_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let wins = enumerate::list(std::process::id());
         tracker::prune(focus::is_alive);
         let mut items = merge(&self.pins, &wins, &tracker::recent, &mut self.seen);
@@ -680,13 +713,13 @@ impl Dock {
             // Alt+Tab / Win+Tab / geser 3 jari: Deck turun supaya tidak menimpa pengalih jendela.
             self.overlap = overlap::Overlap { overlapped: true, fullscreen: true };
         } else {
-            // Pakai jendela aktif yang sebenarnya; kalau itu milik ABRA, pakai jendela luar terakhir.
+            // Pakai jendela aktif yang sebenarnya; kalau itu milik CustomDock, pakai jendela luar terakhir.
             let fg = {
                 let mut pid = 0u32;
                 unsafe { GetWindowThreadProcessId(HWND(fg_now as *mut _), Some(&mut pid)) };
                 if fg_now != 0 && pid != std::process::id() { fg_now } else { tracker::external_foreground() }
             };
-            self.overlap = overlap::evaluate(fg, std::process::id(), self.card_screen_rect(), self.screen);
+            self.overlap = overlap::evaluate(fg, std::process::id(), self.card_screen_rect(), self.area);
         }
         if self.overlap.fullscreen && crate::prefs::get().above_fullscreen {
             self.overlap = overlap::Overlap { overlapped: false, fullscreen: false };
@@ -777,8 +810,22 @@ impl Dock {
 
     fn bind_expressions(&mut self) {
         self.exprs_ok = false;
-        self.k_on = false;
-        let _ = self.props.InsertScalar(&HSTRING::from("k"), 0.0);
+        // Kalau dibangun ulang saat kursor masih di atas dock (mis. ada jendela dibuka/ditutup),
+        // pertahankan zoom & posisi kursor supaya tidak macet setengah jalan.
+        let hovering = self.tracking && self.cursor.is_some();
+        self.k_on = hovering;
+        let _ = self.props.InsertScalar(&HSTRING::from("k"), if hovering { 1.0 } else { 0.0 });
+        if hovering {
+            // Jendela bisa melebar/menyempit saat dibangun ulang: ambil ulang posisi kursor relatif jendela.
+            let mut pt = windows::Win32::Foundation::POINT::default();
+            let x = if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_ok() {
+                (pt.x - self.win_pos.0) as f32
+            } else {
+                self.cursor.unwrap_or(0.0)
+            };
+            self.cursor = Some(x);
+            let _ = self.props.InsertScalar(&HSTRING::from("cx"), x);
+        }
         if self.views.is_empty() {
             return;
         }
@@ -838,7 +885,23 @@ impl Dock {
                 }
             }
             let card_w = format!("({total}) + {:.3}", 2.0 * self.pad_side);
-            self.panel.bind_x_width(&make, &format!("({area:.3} - ({card_w}))/2"), &card_w)?;
+            let card_x = format!("({area:.3} - ({card_w}))/2");
+            self.panel.bind_x_width(&make, &card_x, &card_w)?;
+            // Gembungan kaca ala Lucent: kaca ikut naik di bawah ikon yang diperbesar.
+            let d = self.dpi;
+            let headroom = icon * amp + 6.0 * d;
+            // Tinggi: sedikit di atas puncak ikon yang diperbesar. Lebar: mengikuti jangkauan zoom ikon
+            // (profil kosinus zoom setengah tinggi di reach/2 ≈ 1.18 sigma).
+            let rise = if amp > 0.01 { (icon * amp + 2.0 * d).min(headroom - 1.0 * d).max(0.0) } else { 0.0 };
+            let sigma = (reach * 0.42).max((icon + gap) * 0.62);
+            let depth = self.card_h * 0.45;
+            let edge = self.pad_side + icon / 2.0;
+            // Batas pakai ukuran kartu saat diam (konstanta) supaya rumusnya tidak kepanjangan.
+            let rest_w = rest.total + 2.0 * self.pad_side;
+            let rest_x = (area - rest_w) / 2.0;
+            if let Err(e) = self.panel.bind_bump(&make, &format!("{rest_x:.3}"), &format!("{rest_w:.3}"), edge, rise, sigma, depth, reach) {
+                log::line("dock", &format!("gembungan kaca gagal diikat: {e}"));
+            }
             Ok(())
         })();
         match r {
@@ -1055,7 +1118,7 @@ impl Dock {
         };
         let Some((cx, top)) = self.icon_anchor(slot) else { return };
         if self.tooltip.is_none() {
-            self.tooltip = Tooltip::new(&self.comp, self.dpi, self.screen.0).ok().map(|mut t| {
+            self.tooltip = Tooltip::new(&self.comp, self.dpi).ok().map(|mut t| {
                 t.set_tier(self.tier);
                 t
             });
@@ -1083,7 +1146,7 @@ impl Dock {
         let icon = self.surfaces.get(&it.path).cloned();
         let Some((cx, top)) = self.icon_anchor(slot) else { return };
         if self.preview.is_none() {
-            self.preview = Preview::new(&self.comp, self.hwnd, self.dpi, self.screen.0).ok().map(|mut p| {
+            self.preview = Preview::new(&self.comp, self.hwnd, self.dpi).ok().map(|mut p| {
                 let _ = p.panel_mut().set_tier(self.tier);
                 p
             });
@@ -1401,7 +1464,7 @@ impl Dock {
         }
         self.pending_menu = Some(info);
         if self.menu.is_none() {
-            self.menu = Menu::new(&self.comp, self.hwnd, self.dpi, self.screen, self.tier).ok();
+            self.menu = Menu::new(&self.comp, self.hwnd, self.dpi, self.tier).ok();
         }
         let mut pt = POINT::default();
         unsafe {
@@ -1439,7 +1502,7 @@ impl Dock {
         items.push(menu::Item::action(CMD_STACK_FOLDER, crate::prefs::tr("Buka folder Unduhan"), true));
         self.pending_menu = Some(MenuInfo { item: None, trash: false, special: Some(DOWNLOADS_KEY) });
         if self.menu.is_none() {
-            self.menu = Menu::new(&self.comp, self.hwnd, self.dpi, self.screen, self.tier).ok();
+            self.menu = Menu::new(&self.comp, self.hwnd, self.dpi, self.tier).ok();
         }
         let mut pt = POINT::default();
         unsafe {
@@ -1734,6 +1797,20 @@ impl Dock {
                 self.edge_armed = true;
                 self.update_visibility();
             }
+            TIMER_HOVERWATCH => {
+                if !self.tracking {
+                    kill(self.hwnd, TIMER_HOVERWATCH);
+                } else {
+                    let mut pt = windows::Win32::Foundation::POINT::default();
+                    let _ = unsafe { GetCursorPos(&mut pt) };
+                    let (x0, y0) = self.win_pos;
+                    let inside = pt.x >= x0 && pt.x < x0 + self.win.0 && pt.y >= y0 && pt.y < y0 + self.win.1;
+                    if !inside && self.dragging.is_none() && self.press.is_none() {
+                        kill(self.hwnd, TIMER_HOVERWATCH);
+                        self.on_leave();
+                    }
+                }
+            }
             TIMER_PCLOSE => {
                 if !self.preview_hover && !self.tracking {
                     if let Some(p) = self.preview.as_mut() {
@@ -1777,7 +1854,7 @@ impl Dock {
 
     fn on_strip_enter(&mut self) {
         if self.opts.mode != Mode::Always {
-            timer(self.hwnd, TIMER_DWELL, 200);
+            timer(self.hwnd, TIMER_DWELL, crate::prefs::get().dock_reveal.deck_ms());
         }
     }
 
@@ -1829,6 +1906,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     };
                     if TrackMouseEvent(&mut t).is_ok() {
                         d.tracking = true;
+                        timer(hwnd, TIMER_HOVERWATCH, 250);
                         d.update_visibility();
                     }
                 }

@@ -97,27 +97,26 @@ impl View {
         let full = icon_px;
         let icon_px = if crate::prefs::get().dock_plates { (full * nacre_core::iconplate::BODY).round() } else { full };
         let inset = (full - icon_px) / 2.0;
-        let tile = comp.CreateSpriteVisual()?;
-        tile.SetOffset(Vector3 { X: inset, Y: inset, Z: 0.0 })?;
-        tile.SetSize(Vector2 { X: icon_px, Y: icon_px })?;
-        let grad = comp.CreateLinearGradientBrush()?;
-        grad.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        grad.SetEndPoint(Vector2 { X: 1.0, Y: 1.0 })?;
-        let stops = grad.ColorStops()?;
-        stops.Append(&comp.CreateColorGradientStopWithOffsetAndColor(0.0, Color { A: 255, R: 120, G: 170, B: 255 })?)?;
-        stops.Append(&comp.CreateColorGradientStopWithOffsetAndColor(1.0, Color { A: 255, R: 150, G: 90, B: 240 })?)?;
-        tile.SetBrush(&grad)?;
-        tile.SetClip(&rounded_clip(comp, icon_px, icon_px, icon_px * 0.23)?)?;
-        v.node.Children()?.InsertAtTop(&tile)?;
-        let petal = icon_px * 0.17;
-        let c = inset + icon_px / 2.0;
-        let off = icon_px * 0.15;
-        for (dx, dy) in [(-off, -off), (off, -off), (-off, off), (off, off)] {
+        // Logo Windows 11: empat kotak biru bergradasi (terang di kiri atas, lebih tua di kanan bawah).
+        let logo = icon_px * 0.80;
+        let gap = (logo * 0.045).max(1.0);
+        let sq = (logo - gap) / 2.0;
+        let x0 = inset + (icon_px - logo) / 2.0;
+        let y0 = inset + (icon_px - logo) / 2.0;
+        for (col, row) in [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
             let p = comp.CreateSpriteVisual()?;
-            p.SetSize(Vector2 { X: petal * 2.0, Y: petal * 2.0 })?;
-            p.SetOffset(Vector3 { X: c + dx - petal, Y: c + dy - petal, Z: 0.0 })?;
-            p.SetBrush(&comp.CreateColorBrushWithColor(Color { A: 230, R: 255, G: 255, B: 255 })?)?;
-            p.SetClip(&rounded_clip(comp, petal * 2.0, petal * 2.0, petal)?)?;
+            p.SetSize(Vector2 { X: sq, Y: sq })?;
+            p.SetOffset(Vector3 { X: (x0 + col * (sq + gap)).round(), Y: (y0 + row * (sq + gap)).round(), Z: 0.0 })?;
+            let grad = comp.CreateLinearGradientBrush()?;
+            grad.SetMappingMode(windows::UI::Composition::CompositionMappingMode::Absolute)?;
+            // Gradasi melintasi seluruh logo, bukan per kotak, seperti logo aslinya.
+            grad.SetStartPoint(Vector2 { X: -col * (sq + gap), Y: -row * (sq + gap) })?;
+            grad.SetEndPoint(Vector2 { X: logo - col * (sq + gap), Y: logo - row * (sq + gap) })?;
+            let stops = grad.ColorStops()?;
+            stops.Append(&comp.CreateColorGradientStopWithOffsetAndColor(0.0, Color { A: 255, R: 92, G: 210, B: 255 })?)?;
+            stops.Append(&comp.CreateColorGradientStopWithOffsetAndColor(1.0, Color { A: 255, R: 0, G: 103, B: 192 })?)?;
+            p.SetBrush(&grad)?;
+            p.SetClip(&rounded_clip(comp, sq, sq, sq * 0.07)?)?;
             v.node.Children()?.InsertAtTop(&p)?;
         }
         Ok(v)

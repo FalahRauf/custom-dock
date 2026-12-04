@@ -1,5 +1,5 @@
-pub const BODY: f32 = 0.86;
-const GLYPH: f32 = 0.60;
+pub const BODY: f32 = 0.92;
+const GLYPH: f32 = 0.66;
 const POWER: f32 = 5.0;
 
 fn alpha(b: &[u8], n: u32, x: u32, y: u32) -> u8 {
@@ -203,36 +203,118 @@ pub fn style_icon_v(bgra: &[u8], style: crate::settings::IconStyle, tint_index: 
     out
 }
 
+/// Potong ruang kosong transparan di sekitar logo lalu jadikan persegi, supaya semua logo tampil sama besar.
+fn trim_square(bgra: &[u8], n: u32) -> (Vec<u8>, u32) {
+    let (mut x0, mut y0, mut x1, mut y1) = (n, n, 0u32, 0u32);
+    for y in 0..n {
+        for x in 0..n {
+            if alpha(bgra, n, x, y) > 24 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    if x0 > x1 {
+        return (bgra.to_vec(), n);
+    }
+    let side = (x1 - x0 + 1).max(y1 - y0 + 1);
+    let (cx, cy) = ((x0 + x1 + 1) / 2, (y0 + y1 + 1) / 2);
+    let mut out = vec![0u8; (side * side * 4) as usize];
+    for y in 0..side {
+        for x in 0..side {
+            let (sx, sy) = (cx as i64 - side as i64 / 2 + x as i64, cy as i64 - side as i64 / 2 + y as i64);
+            if sx < 0 || sy < 0 || sx >= n as i64 || sy >= n as i64 {
+                continue;
+            }
+            let s = ((sy as u32 * n + sx as u32) * 4) as usize;
+            let d = ((y * side + x) * 4) as usize;
+            out[d..d + 4].copy_from_slice(&bgra[s..s + 4]);
+        }
+    }
+    (out, side)
+}
+
+fn scale_to(src: &[u8], n: u32, m: u32) -> Vec<u8> {
+    if n == m {
+        return src.to_vec();
+    }
+    if n > m {
+        return resample(src, n, m);
+    }
+    // Perbesar (bilinear) untuk logo yang sangat kecil.
+    let mut out = vec![0u8; (m * m * 4) as usize];
+    let k = n as f32 / m as f32;
+    for y in 0..m {
+        for x in 0..m {
+            let fx = ((x as f32 + 0.5) * k - 0.5).clamp(0.0, (n - 1) as f32);
+            let fy = ((y as f32 + 0.5) * k - 0.5).clamp(0.0, (n - 1) as f32);
+            let (ix, iy) = (fx.floor() as u32, fy.floor() as u32);
+            let (jx, jy) = ((ix + 1).min(n - 1), (iy + 1).min(n - 1));
+            let (tx, ty) = (fx - ix as f32, fy - iy as f32);
+            let o = ((y * m + x) * 4) as usize;
+            for ch in 0..4 {
+                let p = |xx: u32, yy: u32| src[((yy * n + xx) * 4) as usize + ch] as f32;
+                let v = p(ix, iy) * (1.0 - tx) * (1.0 - ty) + p(jx, iy) * tx * (1.0 - ty) + p(ix, jy) * (1.0 - tx) * ty + p(jx, jy) * tx * ty;
+                out[o + ch] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
 pub fn plate(bgra: &[u8], n: u32) -> Vec<u8> {
     if n < 8 || bgra.len() < (n * n * 4) as usize {
         return bgra.to_vec();
     }
     let mut canvas = vec![0u8; (n * n * 4) as usize];
+    let half = n as f32 * BODY / 2.0;
+    let m = (n as f32 * BODY).round() as u32;
+    let off = (n - m) / 2;
     if is_rounded_square(bgra, n) {
-        let m = (n as f32 * BODY).round() as u32;
-        let small = resample(bgra, n, m);
-        over(&mut canvas, n, &small, m, (n - m) / 2, (n - m) / 2);
-    } else {
-        let half = n as f32 * BODY / 2.0;
+        // Ikon yang sudah kotak: potong ruang kosongnya, lalu bentuk ulang ke squircle yang sama untuk semua ikon.
+        let (sq, side) = trim_square(bgra, n);
+        let small = scale_to(&sq, side, m);
         for y in 0..n {
-            let t = y as f32 / n as f32;
-            let v = (255.0 - 22.0 * t) as u32;
             for x in 0..n {
                 let cov = squircle_cov(n, half, x, y);
-                if cov > 0.0 {
-                    let a = (cov * 255.0) as u32;
-                    let i = ((y * n + x) * 4) as usize;
-                    let p = (v * a / 255) as u8;
-                    canvas[i] = (((v + 3).min(255)) * a / 255) as u8;
-                    canvas[i + 1] = p;
-                    canvas[i + 2] = p;
-                    canvas[i + 3] = a as u8;
+                if cov <= 0.0 || x < off || y < off || x - off >= m || y - off >= m {
+                    continue;
+                }
+                let s = (((y - off) * m + (x - off)) * 4) as usize;
+                let d = ((y * n + x) * 4) as usize;
+                for ch in 0..4 {
+                    canvas[d + ch] = (small[s + ch] as f32 * cov) as u8;
                 }
             }
         }
-        let m = (n as f32 * GLYPH).round() as u32;
-        let small = resample(bgra, n, m);
-        over(&mut canvas, n, &small, m, (n - m) / 2, (n - m) / 2);
+    } else {
+        // Logo bebas: pelat putih bergradasi dengan tepi tipis, logo di tengah dengan ukuran seragam.
+        let rim_half = half - (n as f32 * 0.012).max(1.0);
+        for y in 0..n {
+            let t = y as f32 / n as f32;
+            let v = 255.0 - 26.0 * t;
+            for x in 0..n {
+                let cov = squircle_cov(n, half, x, y);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let inner = squircle_cov(n, rim_half, x, y);
+                // Tepi: sedikit lebih gelap supaya pelat tidak "tenggelam" di dock terang.
+                let shade = v - 34.0 * (1.0 - inner);
+                let a = cov * 255.0;
+                let i = ((y * n + x) * 4) as usize;
+                canvas[i] = ((shade + 3.0).min(255.0) * cov) as u8;
+                canvas[i + 1] = (shade * cov) as u8;
+                canvas[i + 2] = (shade * cov) as u8;
+                canvas[i + 3] = a as u8;
+            }
+        }
+        let (sq, side) = trim_square(bgra, n);
+        let g = (n as f32 * GLYPH).round() as u32;
+        let small = scale_to(&sq, side, g);
+        over(&mut canvas, n, &small, g, (n - g) / 2, (n - g) / 2);
     }
     with_shadow(&canvas, n)
 }
@@ -396,11 +478,11 @@ mod tests {
     fn rounded_square_is_shrunk_to_body_with_shadow_below() {
         let n = 100u32;
         let p = plate(&solid(n, 0, 8), n);
-        assert_eq!(alpha(&p, n, 50, 1), 0);
+        assert!(alpha(&p, n, 50, 0) < 40);
         let mid = ((50 * n + 50) * 4) as usize;
-        assert_eq!(&p[mid..mid + 4], &[200, 100, 50, 255]);
-        assert!(alpha(&p, n, 50, 95) > 0 && alpha(&p, n, 50, 95) < 120);
-        assert!(alpha(&p, n, 50, 4) < alpha(&p, n, 50, 95));
+        assert!(p[mid].abs_diff(200) <= 2 && p[mid + 1].abs_diff(100) <= 2 && p[mid + 2].abs_diff(50) <= 2 && p[mid + 3] == 255);
+        assert!(alpha(&p, n, 50, 98) > 0 && alpha(&p, n, 50, 98) < 120);
+        assert!(alpha(&p, n, 50, 2) < alpha(&p, n, 50, 98));
     }
 
     #[test]

@@ -12,6 +12,8 @@ use draw::Painter;
 use nacre_core::island::calendar;
 use nacre_core::island::timer::{Phase, Timer};
 use nacre_core::notch::glance;
+use nacre_core::notch::pills::{Kind as PillKind, Queue as Pills};
+use crate::prefs::tr;
 use nacre_core::notch::state::{self, motion, Event, Live, Look, Mode, OpenOn, Size, Tab, View};
 use nacre_core::visibility::policy::{should_hide, Inputs, Mode as Vis};
 use nacre_platform::loopback::{self, Loopback};
@@ -30,7 +32,6 @@ use windows::UI::Composition::{AnimationDelayBehavior, CompositionDrawingSurface
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{Interface, HSTRING};
@@ -75,6 +76,14 @@ const T_DLDONE: usize = 18;
 const T_SEND: usize = 19;
 const T_SENDDONE: usize = 20;
 const T_TESTSEND: usize = 21;
+const T_PILL: usize = 22;
+const T_TODO: usize = 23;
+const T_CARET: usize = 24;
+const WM_TODO_EDIT: u32 = WM_APP + 28;
+const WM_PILLS: u32 = WM_APP + 26;
+const WM_TASKS: u32 = WM_APP + 27;
+const STRIP_DRAG: u32 = WM_APP + 29;
+const WM_DEVICECHANGE_MSG: u32 = 0x0219;
 const SEND_IDLE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 struct SendSess {
@@ -88,7 +97,7 @@ struct SendSess {
 }
 
 const WIN_W: f32 = 640.0;
-const WIN_H: f32 = 222.0;
+const WIN_H: f32 = 392.0;
 const SHADOW_PAD: f32 = 36.0;
 
 static NOTCH_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -162,6 +171,67 @@ fn post_w(hwnd: isize, msg: u32, w: usize) {
     }
 }
 
+enum PillMsg {
+    Push { kind: PillKind, key: String, title: String, sub: String, linger: Option<i64> },
+    Dismiss(String),
+}
+
+static PILL_INBOX: std::sync::Mutex<Vec<PillMsg>> = std::sync::Mutex::new(Vec::new());
+
+fn send_pill_msg(m: PillMsg) {
+    PILL_INBOX.lock().unwrap_or_else(|e| e.into_inner()).push(m);
+    let h = NOTCH_HWND.load(Ordering::Relaxed);
+    if h != 0 {
+        post(h, WM_PILLS);
+    }
+}
+
+struct QuickSess {
+    paths: Vec<String>,
+    busy: Option<u8>,
+    status: String,
+}
+
+static QUICK_DONE: std::sync::Mutex<Option<Result<Vec<std::path::PathBuf>, String>>> = std::sync::Mutex::new(None);
+static QR_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+const WM_QUICKDONE: u32 = WM_APP + 96;
+const WM_SHOWQR: u32 = WM_APP + 97;
+const WM_SHELFICON: u32 = WM_APP + 98;
+
+pub fn show_qr(text: &str) -> bool {
+    let h = NOTCH_HWND.load(Ordering::Relaxed);
+    if h == 0 || text.trim().is_empty() {
+        return false;
+    }
+    *QR_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.trim().to_string());
+    post(h, WM_SHOWQR);
+    true
+}
+
+pub fn push_pill(kind: PillKind, key: &str, title: &str, sub: &str, linger: Option<i64>) {
+    send_pill_msg(PillMsg::Push { kind, key: key.to_string(), title: title.to_string(), sub: sub.to_string(), linger });
+}
+
+pub fn dismiss_pill(key: &str) {
+    send_pill_msg(PillMsg::Dismiss(key.to_string()));
+}
+
+pub fn begin_task_entry() -> bool {
+    let h = NOTCH_HWND.load(Ordering::Relaxed);
+    if h == 0 || !crate::prefs::get().notch_enabled {
+        return false;
+    }
+    post(h, WM_TODO_EDIT);
+    true
+}
+
+pub fn tasks_changed() {
+    let h = NOTCH_HWND.load(Ordering::Relaxed);
+    if h != 0 {
+        post(h, WM_TASKS);
+    }
+}
+
 fn on_windows_changed() {
     let h = NOTCH_HWND.load(Ordering::Relaxed);
     if h != 0 {
@@ -183,11 +253,20 @@ fn auto_tier(over: Option<Tier>) -> Tier {
 static ISLAND_GAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn island_gap(dpi: f32) -> f32 {
-    if crate::prefs::get().notch_island {
-        (7.0 * dpi).round()
+    let s = crate::prefs::get();
+    if s.notch_island {
+        (s.island_gap as f32 * dpi).round().max(1.0)
     } else {
         0.0
     }
+}
+
+fn notch_monitor() -> nacre_core::display::Monitor {
+    nacre_platform::monitors::target(crate::prefs::get().notch_screen)
+}
+
+fn notch_dpi(mon: &nacre_core::display::Monitor) -> f32 {
+    mon.scale() * crate::prefs::ui_scale() * crate::prefs::get().notch_scale as f32 / 100.0
 }
 
 fn win_size(dpi: f32, screen_w: i32) -> (i32, i32) {
@@ -203,6 +282,7 @@ pub struct Notch {
     dpi: f32,
     win: (i32, i32),
     screen_w: i32,
+    area: nacre_core::display::Area,
 
     mode: Mode,
     look: Look,
@@ -213,11 +293,22 @@ pub struct Notch {
     regions: Vec<Region>,
 
     timer: Timer,
+    session: nacre_core::focus::Session,
+    quick: Option<QuickSess>,
+    qr_card: Option<(String, Option<CompositionDrawingSurface>, f32)>,
+    today_events: Vec<nacre_platform::agenda::Event>,
+    meeting: Option<(nacre_core::quick::Slot, nacre_core::quick::When)>,
+    agenda_tick: u32,
+    focus_log: Vec<nacre_core::focus::Entry>,
+    show_cal: bool,
     t0: Instant,
     last_sec: i64,
     battery: Option<(u8, bool)>,
     charging_fresh: bool,
     glance_idx: usize,
+    sys_info: (Option<(u64, u64)>, Option<u8>, Option<u8>),
+    wifi_name: Option<String>,
+    glance_cfg: glance::Capsule,
 
     media: Media,
     has_media: bool,
@@ -245,6 +336,8 @@ pub struct Notch {
 
     shelf: nacre_core::notch::shelf::Shelf,
     shelf_icons: std::collections::HashMap<String, CompositionDrawingSurface>,
+    shelf_asked: std::collections::HashSet<String>,
+    shelf_worker: Option<nacre_platform::icons::Worker>,
     dnd: drop::Shared,
     _drop_target: Option<windows::Win32::System::Ole::IDropTarget>,
     drop_zone: Option<usize>,
@@ -265,6 +358,7 @@ pub struct Notch {
     app_icons: std::collections::HashMap<String, Option<CompositionDrawingSurface>>,
     vis: Vis,
     reserved: bool,
+    island_shape: bool,
     off: bool,
     shown: bool,
     starting: bool,
@@ -274,6 +368,14 @@ pub struct Notch {
     strip: Option<Strip>,
     tier: Tier,
     glass_override: Option<Tier>,
+    pills: Pills,
+    glow_level: [f32; 3],
+    todo_edit: Option<String>,
+    caret: bool,
+    edit_prev: isize,
+    surrogate: Option<u16>,
+    todo_draft: String,
+    _bt: Option<nacre_platform::devices::Watchers>,
 }
 
 impl Notch {
@@ -296,10 +398,12 @@ impl Notch {
                 0, 0, 400, 200,
                 None, None, Some(hi), None,
             )?;
-            let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0 * crate::prefs::ui_scale();
-            let screen_w = sys::screen_size().0;
+            let mon = notch_monitor();
+            let dpi = notch_dpi(&mon);
+            let area = mon.area;
+            let screen_w = area.w;
             let win = win_size(dpi, screen_w);
-            let _ = SetWindowPos(hwnd, None, (screen_w - win.0) / 2, 0, win.0, win.1, SWP_NOACTIVATE | SWP_NOZORDER);
+            let _ = SetWindowPos(hwnd, None, area.x + (screen_w - win.0) / 2, area.y, win.0, win.1, SWP_NOACTIVATE | SWP_NOZORDER);
             let comp = host.compositor.clone();
             let surface = host.attach(hwnd, (win.0 as f32, win.1 as f32))?;
             let tier = auto_tier(opts.glass);
@@ -323,6 +427,7 @@ impl Notch {
                 dpi,
                 win,
                 screen_w,
+                area,
                 mode: Mode::Rest,
                 look: rest,
                 size: state::size(rest, dpi),
@@ -330,12 +435,23 @@ impl Notch {
                 tracking: false,
                 hover_act: None,
                 regions: Vec::new(),
-                timer: Timer::new(std::env::var("NACRE_TIMER_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(25 * 60)),
+                timer: Timer::new(25 * 60),
+                session: nacre_core::focus::Session::default(),
+                quick: None,
+                qr_card: None,
+                today_events: Vec::new(),
+                meeting: None,
+                agenda_tick: 0,
+                focus_log: Vec::new(),
+                show_cal: false,
                 t0: Instant::now(),
                 last_sec: -1,
                 battery: sys::battery(),
                 charging_fresh: false,
                 glance_idx: 0,
+                sys_info: (nacre_platform::sys::cpu_times(), None, nacre_platform::sys::memory_load()),
+                wifi_name: None,
+                glance_cfg: crate::prefs::get().capsule,
                 media: {
                     let hw = hwnd.0 as isize;
                     if std::env::var_os("NACRE_NO_MEDIA").is_some() {
@@ -374,6 +490,8 @@ impl Notch {
                 lyr_idx: None,
                 shelf: nacre_core::notch::shelf::Shelf::new(24),
                 shelf_icons: std::collections::HashMap::new(),
+                shelf_asked: std::collections::HashSet::new(),
+                shelf_worker: None,
                 dnd: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
                 _drop_target: None,
                 drop_zone: None,
@@ -394,6 +512,7 @@ impl Notch {
                 app_icons: std::collections::HashMap::new(),
                 vis: opts.mode,
                 reserved: false,
+                island_shape: crate::prefs::get().notch_island,
                 off: !crate::prefs::get().notch_enabled,
                 shown: true,
                 starting: true,
@@ -403,6 +522,14 @@ impl Notch {
                 strip: None,
                 tier,
                 glass_override: opts.glass,
+                pills: Pills::default(),
+                glow_level: [0.0; 3],
+                todo_edit: None,
+                caret: false,
+                edit_prev: 0,
+                surrogate: None,
+                todo_draft: String::new(),
+                _bt: None,
             });
             n.refresh();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(n) as isize);
@@ -413,25 +540,40 @@ impl Notch {
             timer(hwnd, T_START, 1600);
             timer(hwnd, T_MINUTE, nacre_platform::time::ms_to_next_minute());
             timer(hwnd, T_PRIVACY, 1500);
+            timer(hwnd, T_TODO, 2500);
             with(hwnd, |d| {
+                d._bt = Some(nacre_platform::devices::watch_bluetooth(|name, on| {
+                    let sub = match (on, crate::prefs::get().lang) {
+                        (true, nacre_core::i18n::Lang::En) => "Connected",
+                        (false, nacre_core::i18n::Lang::En) => "Disconnected",
+                        (true, nacre_core::i18n::Lang::Es) => "Conectado",
+                        (false, nacre_core::i18n::Lang::Es) => "Desconectado",
+                        (true, nacre_core::i18n::Lang::Id) => "Tersambung",
+                        (false, nacre_core::i18n::Lang::Id) => "Terputus",
+                    };
+                    push_pill(PillKind::Device, &format!("bt:{name}"), &name, sub, Some(nacre_core::notch::pills::DEVICE_MS));
+                }));
                 d._drop_target = drop::register(hwnd, WM_DND, d.dnd.clone());
                 if d._drop_target.is_none() {
                     log::line("notch", "seret-taruh tidak tersedia");
                 }
                 d.place_shadow_window();
                 if d.vis != Vis::Always {
-                    d.strip = Strip::new(hwnd, STRIP_ENTER, STRIP_LEAVE).ok();
+                    d.strip = Strip::new(hwnd, STRIP_ENTER, STRIP_LEAVE).ok().map(|s| s.on_file_drag(STRIP_DRAG));
                     d.place_strip();
                 }
                 if opts.reserve && !d.off && !crate::prefs::get().menubar {
                     d.set_reserved(true);
                 }
+                d.load_focus();
+                d.refresh_glance_data(true);
+                d.request_today();
                 d.publish_notch();
                 d.update_visibility();
                 d.sync_download_watch();
             });
             crate::prefs::listen(hwnd);
-            if std::env::var_os("NACRE_TEST_SEND").is_some() {
+            if ["NACRE_TEST_SEND", "NACRE_TEST_OPEN", "NACRE_TEST_QUICK", "NACRE_TEST_QR", "NACRE_TEST_SHELF"].iter().any(|k| std::env::var_os(k).is_some()) {
                 timer(hwnd, T_TESTSEND, 2500);
             }
             log::line("notch", &format!("dibuat tier={tier:?} dpi={dpi} jendela={win:?} layar_w={screen_w}"));
@@ -449,6 +591,7 @@ impl Notch {
 
     fn live(&self) -> Live {
         let running = self.timer.phase == Phase::Running;
+        let n_glance = self.glance_active().len();
         Live {
             media: self.has_media,
             playing: self.playing,
@@ -457,9 +600,12 @@ impl Notch {
             timer_left_s: running.then(|| self.timer.remaining_secs(self.now_ms())),
             charging_fresh: self.charging_fresh,
             shelf: self.shelf.len(),
-            glance: crate::prefs::get().notch_idle == 0,
+            glance: crate::prefs::get().notch_idle == 0 && n_glance > 0,
             download: (crate::prefs::get().notch_downloads && (self.dl.is_some() || self.dl_done.is_some())) || self.send_compact().is_some(),
             wide_music: crate::prefs::get().notch_idle == 2,
+            pill: self.pills.current(self.now_ms()).is_some(),
+            meeting: self.meeting.is_some(),
+            glance_pair: self.glance_pair(n_glance),
         }
     }
 
@@ -468,9 +614,9 @@ impl Notch {
             return;
         }
         self.send = None;
-        let en = crate::prefs::get().lang == nacre_core::i18n::Lang::En;
+        let lang = crate::prefs::get().lang;
         let hw = self.hwnd.0 as isize;
-        match nacre_platform::sendsrv::start(&paths, en, move || post(hw, WM_SEND)) {
+        match nacre_platform::sendsrv::start(&paths, lang, move || post(hw, WM_SEND)) {
             Ok(server) => {
                 let px = (86.0 * self.dpi).floor();
                 let qr = nacre_core::qr::encode(&server.url).and_then(|m| {
@@ -578,9 +724,18 @@ impl Notch {
     fn on_agenda(&mut self) {
         let Some(a) = &self.agenda else { return };
         let mut got = false;
+        let today = Self::today();
+        let mut today_list = None;
         while let Ok(ans) = a.answers.try_recv() {
+            if ans.0 == today {
+                today_list = Some(ans.1.clone().unwrap_or_default());
+            }
             self.cal_events = Some(ans);
             got = true;
+        }
+        if let Some(list) = today_list {
+            self.today_events = list;
+            self.update_meeting();
         }
         if got && self.mode == Mode::Open(Tab::Timer) {
             self.render();
@@ -661,8 +816,41 @@ impl Notch {
         })
     }
 
-    fn glance_items(&self) -> Vec<glance::Item> {
-        glance::items(self.battery.is_some())
+    fn glance_active(&self) -> Vec<glance::Item> {
+        crate::prefs::get().capsule.active(|i| match i {
+            glance::Item::Battery => self.battery.is_some(),
+            glance::Item::System => self.sys_info.1.is_some() || self.sys_info.2.is_some(),
+            glance::Item::Wifi => self.wifi_name.is_some(),
+            glance::Item::Agenda => self.next_event().is_some(),
+            _ => true,
+        })
+    }
+
+    fn glance_pair(&self, n: usize) -> bool {
+        let s = crate::prefs::get();
+        glance::split_fits(s.capsule_layout, s.notch_scale, n)
+    }
+
+    fn next_event(&self) -> Option<(&str, u32)> {
+        let n = nacre_platform::time::local_now();
+        let now = n.hour * 60 + n.minute;
+        self.today_events.iter().filter_map(|e| e.minute.filter(|m| *m >= now).map(|m| (e.title.as_str(), m))).min_by_key(|e| e.1)
+    }
+
+    fn refresh_glance_data(&mut self, full: bool) {
+        let on = crate::prefs::get().capsule;
+        let on = on.enabled();
+        if on.contains(&glance::Item::System) {
+            let now = nacre_platform::sys::cpu_times();
+            if let (Some(prev), Some(cur)) = (self.sys_info.0, now) {
+                self.sys_info.1 = Some(nacre_core::widgets::cpu_percent(prev, cur));
+            }
+            self.sys_info.0 = now.or(self.sys_info.0);
+            self.sys_info.2 = nacre_platform::sys::memory_load();
+        }
+        if full {
+            self.wifi_name = if on.contains(&glance::Item::Wifi) { nacre_platform::wifi::link().map(|l| l.0).filter(|n| !n.is_empty()) } else { None };
+        }
     }
 
     fn glance_text(&self, item: glance::Item) -> String {
@@ -677,16 +865,23 @@ impl Notch {
             glance::Item::Clock => glance::clock(now.hour, now.minute, s.clock_24h, lang),
             glance::Item::Date => {
                 let wd = calendar::weekday(now.year, now.month, now.day) as usize;
-                let days = nacre_core::i18n::weekday_labels(lang, false, calendar::weekday_labels(false));
+                let days = nacre_core::i18n::weekday_labels(lang, false, calendar::weekday_labels(nacre_core::i18n::Lang::Id, false));
                 let month: String = nacre_core::i18n::month_name(lang, now.month, calendar::month_name(now.month)).chars().take(3).collect();
                 format!("{}, {} {}", days[wd], now.day, month)
             }
             glance::Item::Battery => self.battery.map_or(String::new(), |(p, _)| format!("{p}%")),
+            glance::Item::System => glance::system_text(self.sys_info.1, self.sys_info.2),
+            glance::Item::Wifi => self.wifi_name.clone().unwrap_or_default(),
+            glance::Item::Agenda => self.next_event().map_or(String::new(), |(t, m)| format!("{t} \u{00B7} {}", glance::clock(m / 60, m % 60, s.clock_24h, lang))),
         }
     }
 
     fn sync_glance(&self) {
-        if self.look == state::look(Mode::Rest, Some(state::Activity::Glance)) {
+        let act = self.glance_active();
+        let pair = self.look.view == View::Compact(state::Activity::GlancePair);
+        let rest = matches!(self.look.view, View::Compact(state::Activity::Glance | state::Activity::GlancePair)) && !self.look.peek;
+        let live_data = act.iter().any(|i| matches!(i, glance::Item::System | glance::Item::Clock));
+        if rest && (glance::turns(act.len(), pair) > 1 || live_data) {
             let ms = std::env::var("NACRE_GLANCE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(glance::ROTATE_MS);
             timer(self.hwnd, T_GLANCE, ms);
         } else {
@@ -695,7 +890,14 @@ impl Notch {
     }
 
     fn rotate_glance(&mut self) {
-        let n = self.glance_items().len();
+        self.refresh_glance_data(false);
+        let act = self.glance_active();
+        let n = glance::turns(act.len(), self.glance_pair(act.len()));
+        if n <= 1 {
+            self.glance_idx = 0;
+            self.refresh();
+            return;
+        }
         self.glance_idx = glance::next(self.glance_idx, n);
         self.retire_content(120);
         let rise = 6.0 * self.dpi;
@@ -714,6 +916,9 @@ impl Notch {
     fn dispatch(&mut self, ev: Event) {
         let open_on = if crate::prefs::get().notch_hover_open { OpenOn::Hover } else { OpenOn::Click };
         let next = state::step(self.mode, ev, open_on, self.tracking);
+        if next != self.mode && next != Mode::Open(Tab::Todo) && self.todo_edit.is_some() {
+            self.suspend_edit();
+        }
         if next != self.mode {
             log::line("notch", &format!("{:?} --{ev:?}--> {next:?}", self.mode));
             self.mode = next;
@@ -723,7 +928,10 @@ impl Notch {
     }
 
     fn refresh(&mut self) {
-        let look = state::look(self.mode, state::activity(&self.live()));
+        let mut look = state::look(self.mode, state::activity(&self.live()));
+        if self.mode == Mode::Open(Tab::Todo) {
+            look.rows = crate::tasks::with(|l| l.tasks.len()).min(state::TODO_MAX_ROWS as usize) as u8 + u8::from(self.todo_edit.is_some());
+        }
         if look != self.look || self.first {
             self.transition(look);
         } else {
@@ -770,7 +978,7 @@ impl Notch {
         let (px0, pw, ph) = (self.x0(), self.size.w, self.size.h);
         let mut z = state::size(self.look, self.dpi);
         z.radius *= crate::prefs::round(crate::prefs::Role::Notch);
-        z.w = z.w.round();
+        z.w = z.w.min(self.win.0 as f32 - 16.0 * self.dpi).max(z.h).round();
         z.h = z.h.round();
         let gap = island_gap(self.dpi);
         if gap > 0.0 {
@@ -789,6 +997,7 @@ impl Notch {
         if let Some(sh) = self.shadow.as_mut() {
             sh.follow(&self.paint.gfx, (x0, -over, z.w, z.h + over), z.radius, (blur * self.dpi, dy * self.dpi, op), springy);
         }
+        self.paint_glow();
         let e = self.body.ear;
         let (l, r) = (px0.min(x0) - e, (px0 + pw).max(x0 + z.w) + e);
         self.set_region((l.max(0.0), 0.0, r.min(self.win.0 as f32), gap + ph.max(z.h)));
@@ -815,9 +1024,13 @@ impl Notch {
         self.regions.clear();
         let f = Frame { x0: self.x0(), w: self.size.w, h: self.size.h };
         let now_ms = self.now_ms();
-        let items = self.glance_items();
-        let item = items[self.glance_idx.min(items.len() - 1)];
-        let glance = (self.look.view == View::Compact(state::Activity::Glance)).then(|| (item, self.glance_text(item)));
+        let glance: Vec<(glance::Item, String)> = if matches!(self.look.view, View::Compact(state::Activity::Glance | state::Activity::GlancePair)) {
+            let act = self.glance_active();
+            let pair = self.look.view == View::Compact(state::Activity::GlancePair);
+            glance::shown(&act, self.glance_idx, pair).into_iter().map(|i| (i, self.glance_text(i))).collect()
+        } else {
+            Vec::new()
+        };
         self.live_vis = views::Live::default();
         if self.mode == Mode::Open(Tab::Shelf) {
             self.load_shelf_icons();
@@ -885,6 +1098,16 @@ impl Notch {
             cal,
             send,
             send_zone: crate::prefs::get().notch_send,
+            pill: self.pills.current(now_ms).map(|p| views::PillView { kind: p.kind, title: p.title.clone(), sub: p.sub.clone(), swatch: p.key.strip_prefix("color:").and_then(nacre_core::clipstack::parse_color) }),
+            todo: if self.mode == Mode::Open(Tab::Todo) { Self::todo_rows() } else { Vec::new() },
+            todo_done: if self.mode == Mode::Open(Tab::Todo) { crate::tasks::with(|l| l.tasks.iter().filter(|t| t.done).count()) } else { 0 },
+            todo_total: if self.mode == Mode::Open(Tab::Todo) { crate::tasks::with(|l| l.tasks.len()) } else { 0 },
+            todo_more: if self.mode == Mode::Open(Tab::Todo) { crate::tasks::with(|l| l.tasks.len()).saturating_sub(state::TODO_MAX_ROWS as usize) } else { 0 },
+            todo_edit: self.todo_edit.clone().map(|t| (t, self.caret)),
+            focus: self.focus_view(),
+            quick: self.quick.as_ref().map(|q| views::QuickView { count: q.paths.len(), images: q.paths.iter().filter(|p| nacre_core::quick::is_image(p)).count(), busy: q.busy, status: q.status.clone() }),
+            qr: self.qr_card.as_ref().map(|(t, s, px)| views::QrView { surface: s.as_ref(), px: *px, text: t.clone() }),
+            meeting: self.meeting.as_ref().map(|(s, w)| views::MeetingView { title: s.title.clone(), when: *w, link: s.link.is_some(), mic: self.privacy.0, cam: self.privacy.1 }),
         };
         views::draw(&mut self.paint, &c, self.look, f, &d, &mut self.regions, &mut self.live_vis);
         if let Some(r) = self.hover_act.and_then(|a| self.regions.iter().find(|r| r.action == a)) {
@@ -1095,13 +1318,65 @@ impl Notch {
         } else if !want && self.loopback.is_some() {
             self.loopback = None;
         }
+        if !want {
+            self.glow_level = [0.0; 3];
+        }
+        self.paint_glow();
     }
 
     fn on_bands(&mut self) {
+        use nacre_core::theme::{quantize, VisStyle};
         let b = loopback::latest();
+        let spec = loopback::spectrum();
+        let prefs = crate::prefs::get();
+        let n = self.live_vis.bars.len();
         for (i, bar) in self.live_vis.bars.iter().enumerate() {
-            let v = b.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-            let _ = bar.SetScale(Vector3 { X: 1.0, Y: 0.25 + 0.75 * v, Z: 1.0 });
+            let raw = match self.live_vis.vis {
+                VisStyle::Bars => b.get(i).copied().unwrap_or(0.0),
+                VisStyle::Spectrum => spec.get(i).copied().unwrap_or(0.0),
+                VisStyle::Wave => {
+                    let half = (n.max(1) - 1) as f32 / 2.0;
+                    let k = ((i as f32 - half).abs() / half.max(1.0) * (spec.len() - 1) as f32).round() as usize;
+                    spec.get(k).copied().unwrap_or(0.0)
+                }
+                VisStyle::Dots => {
+                    let k = i * 2;
+                    (spec.get(k).copied().unwrap_or(0.0) + spec.get(k + 1).copied().unwrap_or(0.0)) / 2.0
+                }
+            };
+            let v = if prefs.reduce_motion { 0.35 } else { quantize(raw.clamp(0.0, 1.0), prefs.preset) };
+            if self.live_vis.vis == VisStyle::Dots {
+                let s = 0.55 + 0.75 * v;
+                let _ = bar.SetScale(Vector3 { X: s, Y: s, Z: 1.0 });
+                let _ = bar.SetOpacity(0.35 + 0.65 * v);
+            } else {
+                let _ = bar.SetScale(Vector3 { X: 1.0, Y: 0.25 + 0.75 * v, Z: 1.0 });
+            }
+        }
+        let pick = |i: usize| b.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        let target = [pick(0).max(pick(1)), pick(2), pick(3).max(pick(4))];
+        for (cur, t) in self.glow_level.iter_mut().zip(target) {
+            *cur = if t > *cur { 0.6 * t + 0.4 * *cur } else { 0.2 * t + 0.8 * *cur };
+        }
+        self.body.react(self.glow_level);
+    }
+
+    fn glow_on(&self) -> bool {
+        crate::prefs::get().notch_glow && self.has_media && self.playing && self.shown && !self.off && !self.overlap.fullscreen && crate::prefs::get().anim && !crate::prefs::get().reduce_motion
+    }
+
+    fn paint_glow(&mut self) {
+        let s = crate::prefs::get();
+        let edge = s.capsule_decor == glance::Decor::Edge
+            && matches!(self.look.view, View::Compact(state::Activity::Glance | state::Activity::GlancePair))
+            && self.shown
+            && !self.off
+            && !self.overlap.fullscreen;
+        let music = self.glow_on();
+        let rgb = if music { Some(self.tint.unwrap_or_else(crate::prefs::accent)) } else { edge.then(crate::prefs::accent) };
+        self.body.set_aurora(rgb);
+        if edge && !music {
+            self.body.react([0.3, 0.22, 0.3]);
         }
     }
 
@@ -1146,17 +1421,39 @@ impl Notch {
     }
 
     fn load_shelf_icons(&mut self) {
-        let px = (40.0 * self.dpi).round() as i32;
-        for it in self.shelf.items().iter().take(8) {
-            if self.shelf_icons.contains_key(&it.path) {
-                continue;
-            }
-            let bmp = nacre_platform::icons::thumbnail(&it.path, px).or_else(|| nacre_platform::icons::load(&it.path, px));
-            if let Some(b) = bmp {
-                if let Ok(s) = self.paint.gfx.surface_from_bgra(b.w, b.h, &b.bgra) {
-                    self.shelf_icons.insert(it.path.clone(), s);
+        let mut want: Vec<String> = self.shelf.items().iter().take(8).map(|i| i.path.clone()).filter(|p| !self.shelf_asked.contains(p)).collect();
+        want.sort_by_key(|p| p.starts_with("\\\\") || p.starts_with("//"));
+        if want.is_empty() {
+            return;
+        }
+        if self.shelf_worker.is_none() {
+            let hw = self.hwnd.0 as isize;
+            let px = (40.0 * self.dpi).round() as i32;
+            self.shelf_worker = Some(nacre_platform::icons::spawn_thumb_worker(px, move || post(hw, WM_SHELFICON)));
+        }
+        if let Some(w) = &self.shelf_worker {
+            for p in want {
+                if w.requests.send(p.clone()).is_ok() {
+                    self.shelf_asked.insert(p);
                 }
             }
+        }
+    }
+
+    fn on_shelf_icons(&mut self) {
+        let mut got = false;
+        if let Some(w) = &self.shelf_worker {
+            while let Ok((path, bmp)) = w.results.try_recv() {
+                if let Some(b) = bmp {
+                    if let Ok(s) = self.paint.gfx.surface_from_bgra(b.w, b.h, &b.bgra) {
+                        self.shelf_icons.insert(path, s);
+                        got = true;
+                    }
+                }
+            }
+        }
+        if got && self.mode == Mode::Open(Tab::Shelf) {
+            self.render();
         }
     }
 
@@ -1169,7 +1466,7 @@ impl Notch {
 
     fn on_dnd(&mut self, kind: usize, lp: LPARAM) {
         let (sx, sy) = ((lp.0 as u32 & 0xFFFF) as u16 as i16 as f32, ((lp.0 as u32 >> 16) & 0xFFFF) as u16 as i16 as f32);
-        let (cx, cy) = (sx - ((self.screen_w - self.win.0) / 2) as f32, sy);
+        let (cx, cy) = (sx - self.win_x() as f32, sy - self.area.y as f32);
         match kind {
             drop::ENTER => {
                 self.drop_zone = None;
@@ -1200,6 +1497,8 @@ impl Notch {
                     self.dispatch(Event::Dropped);
                 } else if zone == 1 {
                     self.start_send(paths);
+                } else if zone == 4 {
+                    self.start_quick(paths);
                 } else {
                     self.pending = paths;
                     self.dispatch(Event::DragLeave);
@@ -1212,7 +1511,7 @@ impl Notch {
 
     fn shelf_menu(&mut self, i: usize, x: f32, y: f32) {
         if self.menu.is_none() {
-            match Menu::new(&self.paint.comp, self.hwnd, self.dpi, sys::screen_size(), Tier::Full) {
+            match Menu::new(&self.paint.comp, self.hwnd, self.dpi, Tier::Full) {
                 Ok(m) => self.menu = Some(m),
                 Err(_) => return,
             }
@@ -1227,9 +1526,9 @@ impl Notch {
             MItem::action(4, tr("Hapus dari Rak"), true),
         ];
         self.menu_item = Some(i);
-        let wx = (self.screen_w - self.win.0) / 2;
+        let (wx, wy) = (self.win_x(), self.area.y);
         if let Some(m) = self.menu.as_mut() {
-            let _ = m.show(&self.paint.comp, &self.paint.gfx, items, wx + x as i32, y as i32);
+            let _ = m.show(&self.paint.comp, &self.paint.gfx, items, wx + x as i32, wy + y as i32);
         }
     }
 
@@ -1241,13 +1540,14 @@ impl Notch {
         let Some(path) = self.shelf.items().get(i).map(|it| it.path.clone()) else { return };
         match id {
             1 => nacre_platform::launch::open(&path),
-            2 => nacre_platform::launch::run("explorer.exe", &format!("/select,\"{path}\"")),
+            2 => nacre_platform::launch::show("explorer.exe", &format!("/select,\"{path}\"")),
             3 => {
                 let _ = nacre_platform::clipboard::copy_text(&path);
             }
             4 => {
                 self.shelf.remove(&path);
                 self.shelf_icons.remove(&path);
+                self.shelf_asked.remove(&path);
                 self.refresh();
             }
             5 => self.start_send(vec![path]),
@@ -1255,7 +1555,129 @@ impl Notch {
         }
     }
 
+    fn on_pills(&mut self) {
+        let msgs: Vec<PillMsg> = std::mem::take(&mut *PILL_INBOX.lock().unwrap_or_else(|e| e.into_inner()));
+        let s = crate::prefs::get();
+        let now = self.now_ms();
+        let mut changed = false;
+        for m in msgs {
+            match m {
+                PillMsg::Push { kind, key, title, sub, linger } => {
+                    let on = match kind {
+                        PillKind::Device => s.pill_devices,
+                        PillKind::Notice => s.pill_notices,
+                        PillKind::Reminder => s.pill_reminders,
+                        PillKind::Update | PillKind::Info => true,
+                    };
+                    if on {
+                        self.pills.push(kind, &key, &title, &sub, now, linger);
+                        changed = true;
+                    }
+                }
+                PillMsg::Dismiss(k) => changed |= self.pills.dismiss_key(&k),
+            }
+        }
+        if changed {
+            self.sync_pills();
+        }
+    }
+
+    fn sync_pills(&mut self) {
+        let now = self.now_ms();
+        self.pills.prune(now);
+        match self.pills.next_expiry() {
+            Some(t) => timer(self.hwnd, T_PILL, (t - now).clamp(30, 600_000) as u32),
+            None => kill(self.hwnd, T_PILL),
+        }
+        self.update_visibility();
+        self.refresh();
+    }
+
+    fn pill_click(&mut self) {
+        let Some(p) = self.pills.current(self.now_ms()).cloned() else { return };
+        self.pills.dismiss(p.id);
+        match p.kind {
+            PillKind::Reminder => {
+                self.sync_pills();
+                self.dispatch(Event::Click);
+                self.dispatch(Event::SelectTab(Tab::Todo));
+                return;
+            }
+            PillKind::Update => {
+                if let Ok(comp) = self.body.stage.Compositor() {
+                    crate::settings_win::open(&comp);
+                }
+            }
+            PillKind::Device => {
+                if let Some(path) = p.key.strip_prefix("drive:") {
+                    nacre_platform::launch::open(path);
+                }
+            }
+            PillKind::Notice | PillKind::Info => {}
+        }
+        self.sync_pills();
+    }
+
+    fn schedule_tasks(&mut self) {
+        let now_m = crate::tasks::now_minutes();
+        let (fired, next) = crate::tasks::with(|l| {
+            let ids = l.due_now(now_m);
+            for id in &ids {
+                l.mark_fired(*id);
+            }
+            (ids.iter().filter_map(|id| l.get(*id).cloned()).collect::<Vec<_>>(), l.next_due())
+        });
+        if !fired.is_empty() {
+            crate::tasks::save();
+            let lang = crate::tasks::lang();
+            let now = self.now_ms();
+            let s = crate::prefs::get();
+            let title = crate::prefs::tr("Pengingat");
+            for t in &fired {
+                log::line("tugas", &format!("pengingat #{} jatuh tempo", t.id));
+                let label = t.due.map(|d| nacre_core::todo::due_label_lang(d, crate::tasks::now(), lang)).unwrap_or_default();
+                if s.pill_reminders {
+                    self.pills.push(PillKind::Reminder, &format!("todo:{}", t.id), &t.text, &label, now, None);
+                }
+                if self.off || !self.shown || self.overlap.fullscreen || !s.pill_reminders {
+                    crate::mainwin::balloon(title, &t.text);
+                }
+            }
+            self.sync_pills();
+        }
+        match next {
+            Some(m) => timer(self.hwnd, T_TODO, crate::tasks::ms_to_minute(m)),
+            None => kill(self.hwnd, T_TODO),
+        }
+    }
+
+    fn todo_rows() -> Vec<views::TodoRow> {
+        let lang = crate::tasks::lang();
+        let now = crate::tasks::now();
+        let now_m = now.minutes();
+        crate::tasks::with(|l| {
+            l.ordered()
+                .into_iter()
+                .take(state::TODO_MAX_ROWS as usize)
+                .map(|t| views::TodoRow {
+                    id: t.id,
+                    text: t.text.clone(),
+                    done: t.done,
+                    due: t.due.map(|d| nacre_core::todo::due_label_lang(d, now, lang)).unwrap_or_default(),
+                    late: !t.done && t.due.is_some_and(|d| d <= now_m),
+                })
+                .collect()
+        })
+    }
+
     fn on_right_click(&mut self, x: f32, y: f32) {
+        if self.look.view == View::Compact(state::Activity::Pill) && !matches!(self.mode, Mode::Open(_)) {
+            if let Some(id) = self.pills.current(self.now_ms()).map(|p| p.id) {
+                self.pills.dismiss(id);
+                self.sync_pills();
+            }
+            return;
+        }
         if self.mode != Mode::Open(Tab::Shelf) {
             return;
         }
@@ -1293,7 +1715,7 @@ impl Notch {
             if self.cursor_on_media_button() {
                 kill(self.hwnd, T_DWELL);
             } else {
-                timer(self.hwnd, T_DWELL, motion::DWELL_MS);
+                timer(self.hwnd, T_DWELL, crate::prefs::get().notch_reveal.visor_open_ms());
             }
         }
     }
@@ -1346,6 +1768,16 @@ impl Notch {
     }
 
     fn on_click(&mut self, x: f32, y: f32) {
+        if self.look.view == View::Compact(state::Activity::Pill) && !matches!(self.mode, Mode::Open(_)) {
+            self.pill_click();
+            return;
+        }
+        if self.look.view == View::Compact(state::Activity::Meeting) && !matches!(self.mode, Mode::Open(_)) && self.regions.iter().any(|r| r.action == Action::MeetingJoin && r.hit(x, y)) {
+            if let Some(link) = self.meeting.as_ref().and_then(|(s, _)| s.link.clone()) {
+                nacre_platform::launch::open(&link);
+            }
+            return;
+        }
         if !matches!(self.mode, Mode::Open(_)) && !self.on_media_button(x, y) {
             kill(self.hwnd, T_DWELL);
             self.dispatch(Event::Click);
@@ -1372,6 +1804,7 @@ impl Notch {
             Action::ShelfClear => {
                 self.shelf.clear();
                 self.shelf_icons.clear();
+                self.shelf_asked.clear();
                 self.refresh();
             }
             Action::Tab(t) => self.dispatch(Event::SelectTab(t)),
@@ -1383,22 +1816,82 @@ impl Notch {
                     self.timer.start(now);
                 }
                 self.sync_tick();
+                self.save_focus();
                 self.refresh();
             }
             Action::TimerReset => {
-                self.timer.reset();
+                self.session.stage = nacre_core::focus::Stage::Focus;
+                self.timer = Timer::new(self.stage_secs());
                 self.sync_tick();
+                self.save_focus();
                 self.refresh();
             }
-            Action::TimerPlus => {
-                self.timer.adjust(300);
+            Action::TimerPlus | Action::TimerMinus => {
+                let up = a == Action::TimerPlus;
+                let (cat, brk) = (self.session.cat, self.session.stage == nacre_core::focus::Stage::Break);
+                crate::prefs::update(|s| {
+                    if brk {
+                        s.break_mins[cat] = nacre_core::focus::step(s.break_mins[cat], up, true);
+                    } else {
+                        s.focus_mins[cat] = nacre_core::focus::step(s.focus_mins[cat], up, false);
+                    }
+                });
+                self.timer = Timer::new(self.stage_secs());
+                self.save_focus();
                 self.refresh();
             }
-            Action::TimerMinus => {
-                self.timer.adjust(-300);
+            Action::FocusCat(i) => {
+                if self.timer.phase != Phase::Running {
+                    self.session = nacre_core::focus::Session { cat: i as usize, ..nacre_core::focus::Session::default() };
+                    crate::prefs::update(|s| s.focus_cat = i);
+                    self.timer = Timer::new(self.stage_secs());
+                    self.save_focus();
+                    self.refresh();
+                }
+            }
+            Action::FocusSide => {
+                self.show_cal = !self.show_cal;
                 self.refresh();
+            }
+            Action::QuickOp(i) => self.run_quick(i),
+            Action::QuickClose => {
+                self.quick = None;
+                self.refresh();
+            }
+            Action::QrClose => {
+                self.qr_card = None;
+                self.refresh();
+            }
+            Action::MeetingJoin => {
+                if let Some(link) = self.meeting.as_ref().and_then(|(s, _)| s.link.clone()) {
+                    nacre_platform::launch::open(&link);
+                }
             }
             Action::SendDone => self.stop_send(),
+            Action::TodoToggle(id) => {
+                crate::tasks::with(|l| l.toggle(id));
+                self.pills.dismiss_key(&format!("todo:{id}"));
+                crate::tasks::changed();
+                self.sync_pills();
+            }
+            Action::TodoClear => {
+                crate::tasks::with(|l| l.clear_done());
+                crate::tasks::changed();
+            }
+            Action::NextTab => {
+                if let Mode::Open(cur) = self.mode {
+                    let i = Tab::ALL.iter().position(|t| *t == cur).unwrap_or(0);
+                    if self.todo_edit.is_some() {
+                        self.suspend_edit();
+                    }
+                    self.dispatch(Event::SelectTab(Tab::ALL[(i + 1) % Tab::ALL.len()]));
+                }
+            }
+            Action::TodoAdd | Action::TodoField => {
+                if self.todo_edit.is_none() {
+                    self.begin_edit();
+                }
+            }
             Action::CalDay(n) => {
                 self.cal_sel = (self.cal_sel + n).clamp(-3650, 3650);
                 self.render();
@@ -1433,8 +1926,253 @@ impl Notch {
         }
         if finished {
             log::line("notch", "timer selesai");
+            self.finish_stage(now);
             self.sync_tick();
+            self.refresh();
         }
+    }
+
+    fn start_quick(&mut self, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.quick = Some(QuickSess { paths, busy: None, status: String::new() });
+        self.qr_card = None;
+        match self.mode {
+            Mode::Drop => {
+                self.dispatch(Event::Dropped);
+                self.dispatch(Event::SelectTab(Tab::Shelf));
+            }
+            Mode::Open(Tab::Shelf) => self.refresh(),
+            Mode::Open(_) => self.dispatch(Event::SelectTab(Tab::Shelf)),
+            _ => {
+                self.dispatch(Event::Click);
+                self.dispatch(Event::SelectTab(Tab::Shelf));
+            }
+        }
+    }
+
+    fn run_quick(&mut self, i: u8) {
+        use nacre_core::quick::Op;
+        let Some(op) = Op::ALL.get(i as usize).copied() else { return };
+        let Some(q) = self.quick.as_mut() else { return };
+        if q.busy.is_some() {
+            return;
+        }
+        q.busy = Some(i);
+        q.status = tr("Sedang diproses\u{2026}").to_string();
+        let paths = q.paths.clone();
+        let (small, archive) = (tr("kecil").to_string(), tr("Arsip").to_string());
+        let hw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let r = nacre_platform::quickops::run(op, &paths, &small, &archive);
+            *QUICK_DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+            post(hw, WM_QUICKDONE);
+        });
+        self.refresh();
+    }
+
+    fn on_quick_done(&mut self) {
+        let Some(r) = QUICK_DONE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let now = self.now_ms();
+        let (title, sub) = match &r {
+            Ok(files) => {
+                let first = files.first().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let sub = if files.len() > 1 { format!("{first} +{}", files.len() - 1) } else { first };
+                (tr("Selesai").to_string(), sub)
+            }
+            Err(e) => (tr("Gagal").to_string(), e.clone()),
+        };
+        log::line("aksi", &format!("{title}: {sub}"));
+        if let Some(q) = self.quick.as_mut() {
+            q.busy = None;
+            q.status = format!("{title} \u{00B7} {sub}");
+        }
+        self.pills.push(PillKind::Info, "quick", &title, &sub, now, Some(6000));
+        self.sync_pills();
+        self.refresh();
+    }
+
+    fn on_show_qr(&mut self) {
+        let Some(text) = QR_TEXT.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let px = (110.0 * self.dpi).floor();
+        let surf = nacre_core::qr::encode(&text).and_then(|m| {
+            let bmp = nacre_core::qr::render(&m, px as u32, 1);
+            self.paint.gfx.surface_from_bgra(px as u32, px as u32, &bmp).ok()
+        });
+        if surf.is_none() {
+            let now = self.now_ms();
+            self.pills.push(PillKind::Info, "qr", tr("Teks terlalu panjang untuk QR"), "", now, Some(5000));
+            self.sync_pills();
+            return;
+        }
+        let shown: String = text.chars().take(120).collect();
+        self.qr_card = Some((shown, surf, px));
+        self.quick = None;
+        match self.mode {
+            Mode::Open(Tab::Shelf) => self.refresh(),
+            Mode::Open(_) => self.dispatch(Event::SelectTab(Tab::Shelf)),
+            _ => {
+                self.dispatch(Event::Click);
+                self.dispatch(Event::SelectTab(Tab::Shelf));
+            }
+        }
+    }
+
+    fn request_today(&mut self) {
+        let s = crate::prefs::get();
+        if !s.meeting_companion && !s.capsule.enabled().contains(&glance::Item::Agenda) {
+            return;
+        }
+        if self.agenda.is_none() {
+            let hw = self.hwnd.0 as isize;
+            self.agenda = Some(nacre_platform::agenda::spawn(move || post(hw, WM_AGENDA)));
+        }
+        if let Some(a) = &self.agenda {
+            let _ = a.requests.send(Self::today());
+        }
+    }
+
+    fn update_meeting(&mut self) {
+        let was = self.meeting.clone();
+        self.meeting = if crate::prefs::get().meeting_companion && !self.off {
+            let n = nacre_platform::time::local_now();
+            let now = n.hour as u32 * 60 + n.minute as u32;
+            let slots: Vec<nacre_core::quick::Slot> = self
+                .today_events
+                .iter()
+                .filter_map(|e| Some(nacre_core::quick::Slot { title: e.title.clone(), start: e.minute?, minutes: e.minutes.max(15), link: e.link.clone() }))
+                .collect();
+            nacre_core::quick::current(&slots, now).map(|(i, w)| (slots[i].clone(), w))
+        } else {
+            None
+        };
+        if self.meeting != was {
+            self.refresh();
+        }
+    }
+
+    fn stage_secs(&self) -> i64 {
+        if let Some(t) = std::env::var("NACRE_TIMER_SECS").ok().and_then(|s| s.parse::<i64>().ok()) {
+            return t.max(1);
+        }
+        let p = crate::prefs::get();
+        let cat = self.session.cat.min(nacre_core::focus::CATS - 1);
+        let min = match self.session.stage {
+            nacre_core::focus::Stage::Focus => p.focus_mins[cat],
+            nacre_core::focus::Stage::Break => p.break_mins[cat],
+        };
+        (min.max(1) as i64) * 60
+    }
+
+    fn focus_names() -> [String; nacre_core::focus::CATS] {
+        let p = crate::prefs::get();
+        let custom = p.focus_name.as_str().trim();
+        let t = nacre_core::focus::TITLES;
+        [tr(t[0]).to_string(), tr(t[1]).to_string(), tr(t[2]).to_string(), if custom.is_empty() { tr(t[3]).to_string() } else { custom.to_string() }]
+    }
+
+    fn today_key() -> nacre_core::focus::Day {
+        let n = nacre_platform::time::local_now();
+        (n.year as i32, n.month as u32, n.day as u32)
+    }
+
+    fn focus_view(&self) -> views::FocusView {
+        use nacre_core::island::calendar::add_days;
+        let today = Self::today_key();
+        let mut days = [today; 7];
+        for (i, d) in days.iter_mut().enumerate() {
+            let (y, m, dd) = add_days(today.0, today.1, today.2, i as i32 - 6);
+            *d = (y, m, dd);
+        }
+        views::FocusView {
+            cat: self.session.cat,
+            names: Self::focus_names(),
+            stage: self.session.stage,
+            round: self.session.round,
+            today: nacre_core::focus::today(&self.focus_log, today),
+            week: nacre_core::focus::week(&self.focus_log, &days),
+            show_cal: self.show_cal,
+        }
+    }
+
+    fn epoch_ms() -> i64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    }
+
+    fn focus_state_file() -> std::path::PathBuf {
+        crate::paths::config_dir().join("focus_state.txt")
+    }
+
+    fn focus_log_file() -> std::path::PathBuf {
+        crate::paths::config_dir().join("focus_log.txt")
+    }
+
+    fn save_focus(&self) {
+        let now = self.now_ms();
+        let left = self.timer.remaining_ms(now);
+        let saved = nacre_core::focus::Saved {
+            session: self.session,
+            running: self.timer.phase == Phase::Running,
+            remaining_ms: if matches!(self.timer.phase, Phase::Idle | Phase::Finished) { 0 } else { left },
+            deadline_epoch_ms: Self::epoch_ms() + left,
+        };
+        let _ = std::fs::create_dir_all(crate::paths::config_dir());
+        let _ = std::fs::write(Self::focus_state_file(), nacre_core::focus::saved_text(saved));
+    }
+
+    fn load_focus(&mut self) {
+        self.focus_log = nacre_core::focus::parse_log(&std::fs::read_to_string(Self::focus_log_file()).unwrap_or_default());
+        nacre_core::focus::trim(&mut self.focus_log, 4000);
+        let cat = (crate::prefs::get().focus_cat as usize).min(nacre_core::focus::CATS - 1);
+        self.session = nacre_core::focus::Session { cat, ..nacre_core::focus::Session::default() };
+        let saved = std::fs::read_to_string(Self::focus_state_file()).ok().and_then(|t| nacre_core::focus::parse_saved(&t));
+        match saved {
+            Some(sv) => {
+                self.session = sv.session;
+                let left = nacre_core::focus::left_after_restart(sv, Self::epoch_ms());
+                let running = sv.running && left > 0;
+                self.timer = Timer::restore(self.stage_secs(), left, running, self.now_ms());
+                if sv.running && left == 0 {
+                    self.finish_stage(self.now_ms());
+                }
+                log::line("notch", &format!("sesi fokus dipulihkan: kategori {} tahap {:?} sisa {} detik", sv.session.cat, sv.session.stage, left / 1000));
+            }
+            None => self.timer = Timer::new(self.stage_secs()),
+        }
+        self.sync_tick();
+    }
+
+    fn finish_stage(&mut self, now: i64) {
+        use nacre_core::focus::{Entry, Next, Stage};
+        let p = crate::prefs::get();
+        let cat = self.session.cat.min(nacre_core::focus::CATS - 1);
+        let names = Self::focus_names();
+        let (title, sub) = if self.session.stage == Stage::Focus {
+            let minutes = (self.timer.duration / 60).max(1) as u32;
+            let e = Entry { day: Self::today_key(), cat, minutes };
+            self.focus_log.push(e);
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(Self::focus_log_file()) {
+                let _ = f.write_all(nacre_core::focus::log_line(e).as_bytes());
+            }
+            let sub = if p.break_mins[cat] > 0 { format!("{} {} {}", tr("Istirahat"), p.break_mins[cat], tr("menit")) } else { tr("Siap untuk sesi berikutnya").to_string() };
+            (format!("{} {}", names[cat], tr("selesai")), sub)
+        } else {
+            (tr("Istirahat selesai").to_string(), format!("{} {}", tr("Lanjut"), names[cat]))
+        };
+        match self.session.finish(p.focus_mins[cat], p.break_mins[cat]) {
+            Next::StartBreak(_) => {
+                self.timer = Timer::new(self.stage_secs());
+                self.timer.start(now);
+            }
+            Next::Ready(_) => self.timer = Timer::new(self.stage_secs()),
+        }
+        if p.pill_reminders {
+            self.pills.push(PillKind::Info, "focus", &title, &sub, now, Some(8000));
+            self.sync_pills();
+        }
+        self.save_focus();
     }
 
     fn on_power(&mut self) {
@@ -1451,29 +2189,131 @@ impl Notch {
 
     fn pill_screen_rect(&self) -> (i32, i32, i32, i32) {
         let base = state::size(state::look(Mode::Rest, None), self.dpi);
-        let l = ((sys::screen_size().0 as f32 - base.w) / 2.0) as i32;
-        (l, 0, l + base.w as i32, (base.h + 4.0 * self.dpi) as i32)
+        let l = self.area.x + ((self.area.w as f32 - base.w) / 2.0) as i32;
+        (l, self.area.y, l + base.w as i32, self.area.y + (base.h + 4.0 * self.dpi) as i32)
     }
 
     fn place_strip(&self) {
         if let Some(s) = &self.strip {
             let (l, _, r, _) = self.pill_screen_rect();
             let pad = (60.0 * self.dpi) as i32;
-            s.place(l - pad, 0, r - l + 2 * pad, 2);
+            s.place(l - pad, self.area.y, r - l + 2 * pad, 2);
             s.set_visible(!self.overlap.fullscreen && !self.off);
         }
     }
 
+    fn win_x(&self) -> i32 {
+        self.area.x + (self.area.w - self.win.0) / 2
+    }
+
     fn place_shadow_window(&self) {
         if let Some(sh) = &self.shadow {
-            let x = (self.screen_w - self.win.0) / 2 - sh.pad as i32;
-            sh.place_window(self.hwnd, x, 0, self.win.0 + 2 * sh.pad as i32, self.win.1 + sh.pad as i32);
+            let x = self.win_x() - sh.pad as i32;
+            sh.place_window(self.hwnd, x, self.area.y, self.win.0 + 2 * sh.pad as i32, self.win.1 + sh.pad as i32);
             sh.set_visible(self.shown && !self.off);
         }
     }
 
     fn interacting(&self) -> bool {
-        self.tracking || matches!(self.mode, Mode::Open(_) | Mode::Drop) || self.grace
+        self.tracking || matches!(self.mode, Mode::Open(_) | Mode::Drop) || self.grace || self.todo_edit.is_some()
+    }
+
+    fn begin_edit(&mut self) {
+        if self.mode != Mode::Open(Tab::Todo) {
+            if !matches!(self.mode, Mode::Open(_)) {
+                self.dispatch(Event::Click);
+            }
+            self.dispatch(Event::SelectTab(Tab::Todo));
+        }
+        kill(self.hwnd, T_LEAVE);
+        self.todo_edit = Some(std::mem::take(&mut self.todo_draft));
+        self.caret = true;
+        self.surrogate = None;
+        unsafe {
+            let fg = GetForegroundWindow();
+            self.edit_prev = if fg == self.hwnd { 0 } else { fg.0 as isize };
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE.0 as isize));
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.hwnd));
+        }
+        timer(self.hwnd, T_CARET, 530);
+        self.update_visibility();
+        self.refresh();
+    }
+
+    fn suspend_edit(&mut self) {
+        if let Some(t) = self.todo_edit.as_ref() {
+            self.todo_draft = t.clone();
+        }
+        self.end_edit();
+    }
+
+    fn end_edit(&mut self) {
+        if self.todo_edit.take().is_none() {
+            return;
+        }
+        kill(self.hwnd, T_CARET);
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE.0 as isize);
+            let prev = std::mem::take(&mut self.edit_prev);
+            if GetForegroundWindow() == self.hwnd && prev != 0 && IsWindow(Some(HWND(prev as *mut _))).as_bool() {
+                let _ = SetForegroundWindow(HWND(prev as *mut _));
+            }
+        }
+        if !self.tracking && matches!(self.mode, Mode::Open(_)) {
+            timer(self.hwnd, T_LEAVE, motion::LEAVE_GRACE_MS);
+        }
+        self.refresh();
+    }
+
+    fn on_char(&mut self, unit: u16) {
+        let Some(text) = self.todo_edit.as_mut() else { return };
+        match unit {
+            8 => {
+                text.pop();
+            }
+            13 => {
+                let t = std::mem::take(text);
+                if t.trim().is_empty() {
+                    self.end_edit();
+                    return;
+                }
+                if let Some(id) = crate::tasks::with(|l| l.add(&t, crate::tasks::now())) {
+                    log::line("tugas", &format!("tugas #{id} ditambahkan dari Visor"));
+                    crate::tasks::changed();
+                }
+            }
+            27 => {
+                self.end_edit();
+                return;
+            }
+            0xD800..=0xDBFF => {
+                self.surrogate = Some(unit);
+                return;
+            }
+            0xDC00..=0xDFFF => {
+                if let Some(hi) = self.surrogate.take() {
+                    if let Ok(s) = String::from_utf16(&[hi, unit]) {
+                        if text.chars().count() < 160 {
+                            text.push_str(&s);
+                        }
+                    }
+                }
+            }
+            u if u >= 32 => {
+                if let Some(ch) = char::from_u32(u as u32) {
+                    if text.chars().count() < 160 {
+                        text.push(ch);
+                    }
+                }
+            }
+            _ => return,
+        }
+        self.caret = true;
+        timer(self.hwnd, T_CARET, 530);
+        self.render();
     }
 
     fn update_visibility(&mut self) {
@@ -1483,7 +2323,7 @@ impl Notch {
             edge_armed: self.edge_armed,
             starting: self.starting,
             fullscreen: self.overlap.fullscreen,
-            revealing: false,
+            revealing: !self.overlap.fullscreen && self.pills.current(self.now_ms()).is_some(),
         };
         let hide = self.off || should_hide(self.vis, &inputs);
         if let Some(s) = &self.strip {
@@ -1516,35 +2356,36 @@ impl Notch {
 
     fn publish_notch(&self) {
         if self.off {
-            crate::services::set_notch(0, 0, 0);
+            crate::services::set_notch(0, 0, 0, 0);
             return;
         }
-        let (l, _, r, h) = self.pill_screen_rect();
-        crate::services::set_notch(l, r, h - (4.0 * self.dpi) as i32);
+        let (l, t, r, b) = self.pill_screen_rect();
+        crate::services::set_notch(l, r, b - t - (4.0 * self.dpi) as i32, t);
     }
 
     fn set_reserved(&mut self, on: bool) {
         self.reserved = on;
         if on {
             let strip = (34.0 * self.dpi).ceil() as i32;
-            let r = nacre_platform::shell::appbar::reserve_top(self.hwnd, self.screen_w, strip);
+            let r = nacre_platform::shell::appbar::reserve_top(self.hwnd, self.area, strip);
             log::line("appbar", &format!("atas strip={strip} hasil={r:?}"));
         } else {
-            nacre_platform::shell::appbar::release_top();
+            nacre_platform::shell::appbar::release_top_if(self.hwnd);
         }
     }
 
     fn apply_prefs(&mut self) {
         let s = crate::prefs::get();
         self.off = !s.notch_enabled;
-        let (vis, reserve) = (s.notch.mode(), s.notch.reserves() && s.notch_enabled && !s.menubar);
+        let rail_here = s.menubar && nacre_platform::monitors::target(s.rail_screen).area == notch_monitor().area;
+        let (vis, reserve) = (s.notch.mode(), s.notch.reserves() && s.notch_enabled && !rail_here);
         if vis != self.vis {
             self.vis = vis;
             if vis == Vis::Always {
                 self.strip = None;
                 self.edge_armed = false;
             } else if self.strip.is_none() {
-                self.strip = Strip::new(self.hwnd, STRIP_ENTER, STRIP_LEAVE).ok();
+                self.strip = Strip::new(self.hwnd, STRIP_ENTER, STRIP_LEAVE).ok().map(|s| s.on_file_drag(STRIP_DRAG));
                 self.place_strip();
             }
         }
@@ -1559,9 +2400,41 @@ impl Notch {
         }
         self.update_visibility();
         self.sync_download_watch();
+        if s.capsule != self.glance_cfg {
+            self.glance_cfg = s.capsule;
+            self.glance_idx = 0;
+            self.refresh_glance_data(true);
+            if self.agenda.is_none() {
+                self.request_today();
+            }
+        }
         self.first = true;
+        self.on_reconfigure();
         self.refresh();
+        if s.notch_island != self.island_shape {
+            self.island_shape = s.notch_island;
+            self.morph(s.notch_island);
+        }
+        if self.timer.phase == Phase::Idle && self.timer.duration != self.stage_secs() {
+            self.timer = Timer::new(self.stage_secs());
+            self.save_focus();
+        }
         log::line("notch", &format!("pengaturan: perilaku={vis:?} cadangan={reserve} mati={}", self.off));
+    }
+
+    fn morph(&mut self, to_island: bool) {
+        if !crate::prefs::get().anim || crate::prefs::get().reduce_motion || !self.shown {
+            return;
+        }
+        let Ok(comp) = self.body.stage.Compositor() else { return };
+        let (x0, w, h, gap) = (self.x0(), self.size.w, self.size.h, island_gap(self.dpi));
+        let cx = x0 + w / 2.0;
+        let center = windows_numerics::Vector3 { X: cx, Y: if to_island { gap + h / 2.0 } else { 0.0 }, Z: 0.0 };
+        let _ = crate::motion::droplet(&comp, &self.body.stage, center, to_island);
+        let rgb = if crate::prefs::get().notch_material == nacre_core::settings::Material::Black { [body::ONYX.0, body::ONYX.1, body::ONYX.2] } else { [235, 240, 255] };
+        let land = if to_island { gap } else { (7.0 * self.dpi).round() };
+        let _ = crate::motion::drip(&comp, &self.body.ghost, cx, land, (11.0 * self.dpi).round(), rgb, to_island);
+        timer(self.hwnd, T_GHOST, crate::motion::MORPH_MS + 80);
     }
 
     fn refresh_tier(&mut self) {
@@ -1574,19 +2447,25 @@ impl Notch {
     }
 
     fn on_reconfigure(&mut self) {
-        let screen_w = sys::screen_size().0;
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0 * crate::prefs::ui_scale();
+        let mon = notch_monitor();
+        let screen_w = mon.area.w;
+        let dpi = notch_dpi(&mon);
         let win = win_size(dpi, screen_w);
-        if win == self.win && screen_w == self.screen_w && (dpi - self.dpi).abs() < 0.01 {
+        if win == self.win && mon.area == self.area && (dpi - self.dpi).abs() < 0.01 {
             return;
         }
         log::line("notch", &format!("konfigurasi ulang layar_w={screen_w} dpi={dpi}"));
         let dpi_changed = (dpi - self.dpi).abs() >= 0.01;
+        let moved = mon.area != self.area;
         self.screen_w = screen_w;
+        self.area = mon.area;
         self.dpi = dpi;
         self.win = win;
         unsafe {
-            let _ = SetWindowPos(self.hwnd, None, (screen_w - win.0) / 2, 0, win.0, win.1, SWP_NOACTIVATE | SWP_NOZORDER);
+            let _ = SetWindowPos(self.hwnd, None, self.win_x(), self.area.y, win.0, win.1, SWP_NOACTIVATE | SWP_NOZORDER);
+        }
+        if moved && self.reserved {
+            self.set_reserved(true);
         }
         let _ = self._surface.root.SetSize(Vector2 { X: win.0 as f32, Y: win.1 as f32 });
         self.body.resize(win);
@@ -1615,8 +2494,17 @@ impl Notch {
                     self.dispatch(Event::Dwell);
                 }
             }
+            T_CARET => {
+                if self.todo_edit.is_some() {
+                    self.caret = !self.caret;
+                    timer(self.hwnd, T_CARET, 530);
+                    if self.mode == Mode::Open(Tab::Todo) {
+                        self.render();
+                    }
+                }
+            }
             T_LEAVE => {
-                if !self.tracking && !self.send_pinned() {
+                if !self.tracking && !self.send_pinned() && self.todo_edit.is_none() {
                     self.dispatch(Event::Leave);
                 }
             }
@@ -1632,7 +2520,7 @@ impl Notch {
                 self.refresh();
             }
             T_WINCHG => {
-                let mut ov = overlap::evaluate(tracker::external_foreground(), std::process::id(), self.pill_screen_rect(), sys::screen_size());
+                let mut ov = overlap::evaluate(tracker::external_foreground(), std::process::id(), self.pill_screen_rect(), self.area);
                 if ov.fullscreen && crate::prefs::get().above_fullscreen {
                     ov = overlap::Overlap { overlapped: false, fullscreen: false };
                 }
@@ -1674,10 +2562,33 @@ impl Notch {
                 kill(self.hwnd, T_SENDDONE);
                 self.refresh();
             }
+            T_PILL => self.sync_pills(),
+            T_TODO => self.schedule_tasks(),
             T_TESTSEND => {
                 kill(self.hwnd, T_TESTSEND);
                 if let Ok(p) = std::env::var("NACRE_TEST_SEND") {
                     self.start_send(p.split(';').map(|s| s.to_string()).collect());
+                }
+                if let Ok(p) = std::env::var("NACRE_TEST_QUICK") {
+                    self.start_quick(p.split(';').map(|s| s.to_string()).collect());
+                }
+                if let Ok(p) = std::env::var("NACRE_TEST_SHELF") {
+                    for one in p.split(';') {
+                        self.shelf.add(one);
+                    }
+                }
+                if let Ok(t) = std::env::var("NACRE_TEST_QR") {
+                    show_qr(&t);
+                }
+                if let Ok(t) = std::env::var("NACRE_TEST_OPEN") {
+                    let tab = match t.as_str() {
+                        "shelf" => Tab::Shelf,
+                        "timer" => Tab::Timer,
+                        "todo" => Tab::Todo,
+                        _ => Tab::Play,
+                    };
+                    self.dispatch(Event::Click);
+                    self.dispatch(Event::SelectTab(tab));
                 }
             }
             T_DLDONE => {
@@ -1693,9 +2604,17 @@ impl Notch {
                 }
             }
             T_MINUTE => {
+                self.agenda_tick += 1;
+                self.refresh_glance_data(true);
+                if self.agenda_tick % 10 == 1 {
+                    self.request_today();
+                }
+                self.update_meeting();
                 if sys::battery() != self.battery {
                     self.on_power();
-                } else if self.look.view == View::Compact(state::Activity::Glance) {
+                } else if matches!(self.look.view, View::Rest | View::Compact(state::Activity::Glance | state::Activity::GlancePair)) {
+                    self.refresh();
+                } else if matches!(self.look.view, View::Open(_)) && self.todo_edit.is_none() {
                     self.render();
                 }
                 timer(self.hwnd, T_MINUTE, nacre_platform::time::ms_to_next_minute());
@@ -1750,7 +2669,39 @@ fn xy(lp: LPARAM) -> (f32, f32) {
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE => {
+            if with(hwnd, |d| d.todo_edit.is_some()).unwrap_or(false) {
+                LRESULT(MA_ACTIVATE as isize)
+            } else {
+                LRESULT(MA_NOACTIVATE as isize)
+            }
+        }
+        WM_CHAR => {
+            with(hwnd, |d| d.on_char(wp.0 as u16));
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wp.0 as u16 == 0x1B => {
+            with(hwnd, |d| d.end_edit());
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wp.0 & 0xFFFF) == 0 {
+                with(hwnd, |d| {
+                    if d.todo_edit.is_some() {
+                        d.suspend_edit();
+                    }
+                });
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_TODO_EDIT => {
+            with(hwnd, |d| {
+                if d.todo_edit.is_none() && !d.off {
+                    d.begin_edit();
+                }
+            });
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = xy(lp);
             if with(hwnd, |d| d.on_down(x, y)).unwrap_or(false) {
@@ -1787,12 +2738,63 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             with(hwnd, |d| d.on_agenda());
             LRESULT(0)
         }
+        WM_SHELFICON => {
+            with(hwnd, |d| d.on_shelf_icons());
+            LRESULT(0)
+        }
+        WM_DEVICECHANGE_MSG => {
+            let ev = wp.0 as u32;
+            if ev == 0x8000 || ev == 0x8004 {
+                let lang = crate::prefs::get().lang;
+                for l in nacre_platform::devices::volume_letters(lp.0) {
+                    let label = nacre_platform::devices::drive_label(l);
+                    let title = if label.is_empty() {
+                        match lang {
+                            nacre_core::i18n::Lang::Id => "Flashdisk".to_string(),
+                            nacre_core::i18n::Lang::En => "USB drive".to_string(),
+                            nacre_core::i18n::Lang::Es => "Unidad USB".to_string(),
+                        }
+                    } else { label };
+                    let state = match (ev == 0x8000, lang) {
+                        (true, nacre_core::i18n::Lang::En) => "connected",
+                        (false, nacre_core::i18n::Lang::En) => "removed",
+                        (true, nacre_core::i18n::Lang::Es) => "conectado",
+                        (false, nacre_core::i18n::Lang::Es) => "retirado",
+                        (true, nacre_core::i18n::Lang::Id) => "tersambung",
+                        (false, nacre_core::i18n::Lang::Id) => "dilepas",
+                    };
+                    push_pill(PillKind::Device, &format!("drive:{l}:\\"), &title, &format!("({l}:) {state}"), Some(nacre_core::notch::pills::DEVICE_MS));
+                }
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_PILLS => {
+            with(hwnd, |d| d.on_pills());
+            LRESULT(0)
+        }
+        WM_TASKS => {
+            with(hwnd, |d| {
+                d.schedule_tasks();
+                if d.mode == Mode::Open(Tab::Todo) {
+                    d.refresh();
+                }
+            });
+            LRESULT(0)
+        }
         WM_SEND => {
             with(hwnd, |d| d.on_send());
             LRESULT(0)
         }
         WM_DND => {
             with(hwnd, |d| d.on_dnd(wp.0, lp));
+            LRESULT(0)
+        }
+        WM_QUICKDONE => {
+            with(hwnd, |d| d.on_quick_done());
+            LRESULT(0)
+        }
+        WM_SHOWQR => {
+            with(hwnd, |d| d.on_show_qr());
             LRESULT(0)
         }
         WM_AFTERDROP => {
@@ -1842,7 +2844,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         STRIP_ENTER => {
             with(hwnd, |d| {
                 if d.vis != Vis::Always {
-                    timer(hwnd, T_EDGE, 200);
+                    timer(hwnd, T_EDGE, crate::prefs::get().notch_reveal.visor_edge_ms());
+                }
+            });
+            LRESULT(0)
+        }
+        STRIP_DRAG => {
+            with(hwnd, |d| {
+                if d.vis != Vis::Always && !d.off {
+                    kill(hwnd, T_EDGE);
+                    d.grace = true;
+                    timer(hwnd, T_GRACE, 3000);
+                    log::line("notch", "file diseret ke tepi atas: Visor dimunculkan");
+                    d.update_visibility();
                 }
             });
             LRESULT(0)
@@ -1907,7 +2921,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 }
 
 fn hover_scale(a: Action) -> f32 {
-    if matches!(a, Action::ShelfItem(_)) {
+    if matches!(a, Action::ShelfItem(_) | Action::TodoToggle(_)) {
         crate::motion::HOVER_ROW
     } else {
         crate::motion::HOVER_BUTTON

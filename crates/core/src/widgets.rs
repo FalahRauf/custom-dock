@@ -7,6 +7,9 @@ pub enum Kind {
     Digital,
     Battery,
     System,
+    Photo,
+    PhotoSmall,
+    PhotoLarge,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,10 +18,11 @@ pub enum Category {
     Calendar,
     Battery,
     System,
+    Photo,
 }
 
 impl Category {
-    pub const ALL: [Category; 4] = [Category::Clock, Category::Calendar, Category::Battery, Category::System];
+    pub const ALL: [Category; 5] = [Category::Clock, Category::Calendar, Category::Battery, Category::System, Category::Photo];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -26,12 +30,13 @@ impl Category {
             Category::Calendar => "Kalender",
             Category::Battery => "Baterai",
             Category::System => "Sistem",
+            Category::Photo => "Foto",
         }
     }
 }
 
 impl Kind {
-    pub const ALL: [Kind; 7] = [Kind::Clock, Kind::WorldClock, Kind::Digital, Kind::Calendar, Kind::Month, Kind::Battery, Kind::System];
+    pub const ALL: [Kind; 8] = [Kind::Clock, Kind::WorldClock, Kind::Digital, Kind::Calendar, Kind::Month, Kind::Battery, Kind::System, Kind::Photo];
 
     pub fn key(self) -> &'static str {
         match self {
@@ -42,16 +47,22 @@ impl Kind {
             Kind::Digital => "digital",
             Kind::Battery => "battery",
             Kind::System => "system",
+            Kind::Photo => "photo",
+            Kind::PhotoSmall => "photo_s",
+            Kind::PhotoLarge => "photo_l",
         }
     }
 
     pub fn parse(s: &str) -> Option<Kind> {
-        Kind::ALL.iter().copied().find(|k| k.key() == s.trim())
+        Kind::ALL.iter().copied().chain([Kind::PhotoSmall, Kind::PhotoLarge]).find(|k| k.key() == s.trim())
     }
 
     pub fn cells(self) -> (u32, u32) {
         match self {
             Kind::WorldClock => (2, 1),
+            Kind::Photo => (2, 2),
+            Kind::PhotoSmall => (1, 1),
+            Kind::PhotoLarge => (3, 3),
             _ => (1, 1),
         }
     }
@@ -62,6 +73,7 @@ impl Kind {
             Kind::Calendar | Kind::Month => Category::Calendar,
             Kind::Battery => Category::Battery,
             Kind::System => Category::System,
+            Kind::Photo | Kind::PhotoSmall | Kind::PhotoLarge => Category::Photo,
         }
     }
 
@@ -74,6 +86,7 @@ impl Kind {
             Kind::Digital => "Jam Digital",
             Kind::Battery => "Status",
             Kind::System => "Monitor Sistem",
+            Kind::Photo | Kind::PhotoSmall | Kind::PhotoLarge => "Foto",
         }
     }
 
@@ -86,7 +99,12 @@ impl Kind {
             Kind::Digital => "Lihat jam dan tanggal dalam angka.",
             Kind::Battery => "Lihat status baterai perangkat.",
             Kind::System => "Lihat pemakaian CPU dan memori.",
+            Kind::Photo | Kind::PhotoSmall | Kind::PhotoLarge => "Tampilkan gambar pilihanmu sendiri.",
         }
+    }
+
+    pub fn is_photo(self) -> bool {
+        matches!(self, Kind::Photo | Kind::PhotoSmall | Kind::PhotoLarge)
     }
 
     pub fn dark_card(self) -> bool {
@@ -106,26 +124,37 @@ pub fn size_of(k: Kind, dpi: f32) -> (f32, f32) {
     ((cw as f32 * CELL + (cw - 1) as f32 * GAP) * dpi, (ch as f32 * CELL + (ch - 1) as f32 * GAP) * dpi)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Placed {
     pub kind: Kind,
     pub x: i32,
     pub y: i32,
+    /// Path gambar untuk widget Foto (kosong untuk widget lain).
+    pub image: String,
 }
 
 pub fn to_text(list: &[Placed]) -> String {
-    list.iter().map(|p| format!("{} {} {}\n", p.kind.key(), p.x, p.y)).collect()
+    list.iter()
+        .map(|p| {
+            if p.image.is_empty() {
+                format!("{} {} {}\n", p.kind.key(), p.x, p.y)
+            } else {
+                format!("{} {} {} {}\n", p.kind.key(), p.x, p.y, p.image)
+            }
+        })
+        .collect()
 }
 
 pub fn from_text(t: &str) -> Vec<Placed> {
     t.trim_start_matches('\u{feff}')
         .lines()
         .filter_map(|l| {
-            let mut it = l.split_whitespace();
+            let mut it = l.trim().splitn(4, ' ');
             let kind = Kind::parse(it.next()?)?;
-            let x = it.next()?.parse().ok()?;
-            let y = it.next()?.parse().ok()?;
-            Some(Placed { kind, x, y })
+            let x = it.next()?.trim().parse().ok()?;
+            let y = it.next()?.trim().parse().ok()?;
+            let image = it.next().unwrap_or("").trim().to_string();
+            Some(Placed { kind, x, y, image })
         })
         .collect()
 }
@@ -301,9 +330,9 @@ mod tests {
 
     #[test]
     fn placed_round_trips_and_skips_junk() {
-        let list = vec![Placed { kind: Kind::Clock, x: 10, y: -20 }, Placed { kind: Kind::WorldClock, x: 300, y: 40 }];
+        let list = vec![Placed { kind: Kind::Clock, x: 10, y: -20, image: String::new() }, Placed { kind: Kind::WorldClock, x: 300, y: 40, image: String::new() }, Placed { kind: Kind::Photo, x: 5, y: 6, image: r"C:\a b\c.png".into() }];
         assert_eq!(from_text(&to_text(&list)), list);
-        assert_eq!(from_text("nope 1 2\nclock x 3\nbattery 5 6\n"), vec![Placed { kind: Kind::Battery, x: 5, y: 6 }]);
+        assert_eq!(from_text("nope 1 2\nclock x 3\nbattery 5 6\n"), vec![Placed { kind: Kind::Battery, x: 5, y: 6, image: String::new() }]);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.0.0.1"
+  #define AppVersion "1.2.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\target\release"
@@ -51,10 +51,24 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: startmenu
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "CustomDock"; ValueData: """{app}\{#AppExe}"""; Flags: uninsdeletevalue; Tasks: autostart
 
+[UninstallRun]
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""CustomDock Autostart"" /F"; Flags: runhidden; RunOnceId: "RemoveAbraTask"
+
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch CustomDock now"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExe}"; Flags: nowait; Check: IsRelaunch
 
 [Code]
+function IsRelaunch(): Boolean;
+var
+  i: Integer;
+begin
+  Result := False;
+  for i := 1 to ParamCount do
+    if CompareText(ParamStr(i), '/RELAUNCH') = 0 then
+      Result := True;
+end;
+
 procedure StopApp();
 var
   rc: Integer;

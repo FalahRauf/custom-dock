@@ -1,3 +1,4 @@
+mod bell;
 mod effect_graph;
 mod panel;
 

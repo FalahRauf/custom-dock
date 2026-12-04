@@ -27,6 +27,9 @@ mod topmost;
 mod tray;
 mod macshortcuts;
 mod single_instance;
+mod tasks;
+mod themes;
+mod updater;
 
 use nacre_core::visibility::policy::Mode;
 use nacre_platform::{log, shell::taskbar};
@@ -54,6 +57,7 @@ struct Args {
     set_icon: Option<(String, String)>,
     glass: Option<Tier>,
     exit_after: Option<u32>,
+    after: Option<u32>,
 }
 
 fn flag_value(v: &[String], name: &str) -> Option<String> {
@@ -83,6 +87,7 @@ fn parse_args() -> Args {
             _ => None,
         }),
         exit_after: v.iter().position(|a| a == "--exit-after").and_then(|i| v.get(i + 1)).and_then(|s| s.parse().ok()),
+        after: flag_value(&v, "--after").and_then(|s| s.parse().ok()),
     }
 }
 
@@ -91,6 +96,7 @@ fn release_all(why: &str) {
     nacre_platform::shell::appbar::release();
     log::line("exit", "appbar ok");
     tray::shutdown();
+    nacre_platform::brightness::restore();
     fx::restore_all();
     log::line("exit", "fx ok");
     taskbar::restore();
@@ -117,10 +123,23 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     log::init(paths::log());
+    if let Some(pid) = args.after {
+        let mut waited = 0;
+        while waited < 150 && nacre_platform::process::is_alive(pid) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            waited += 1;
+        }
+        log::line("start", &format!("menunggu proses {pid} selesai: {} ms", waited * 100));
+    }
 
-    let (mutex, event) = match single_instance::acquire() {
-        single_instance::Role::Secondary => return,
-        single_instance::Role::Primary(m, e) => (m, e),
+    let mut tries = if args.after.is_some() { 25 } else { 1 };
+    let (mutex, event) = loop {
+        tries -= 1;
+        match single_instance::acquire() {
+            single_instance::Role::Primary(m, e) => break (m, e),
+            single_instance::Role::Secondary if tries > 0 => std::thread::sleep(std::time::Duration::from_millis(200)),
+            single_instance::Role::Secondary => return,
+        }
     };
     let _keep = mutex;
     log::line("start", &format!("hide={} demo={}", args.hide_taskbar, args.demo_surface));
@@ -141,6 +160,7 @@ fn main() {
     }
 
     prefs::init();
+    nacre_platform::text::prefer(prefs::get().font.faces());
     let pref = prefs::get();
     let host = match nacre_ui::host::Host::new() {
         Ok(h) => h,
@@ -151,11 +171,14 @@ fn main() {
     };
 
     let Ok(main_hwnd) = mainwin::create() else { return };
+    mainwin::set_compositor(&host.compositor);
+    mainwin::watch_displays(main_hwnd);
     single_instance::listen(event, main_hwnd);
     mainwin::add_tray(main_hwnd);
     if let Some(s) = args.exit_after {
         mainwin::set_exit_timer(main_hwnd, s);
     }
+    mainwin::set_test_block(main_hwnd);
 
     if !args.no_dock {
         let created = dock::Dock::create(&host, main_hwnd, dock::Options {
@@ -194,12 +217,14 @@ fn main() {
     if let Err(e) = macshortcuts::init() {
         log::line("macshortcuts", &format!("gagal: {e}"));
     }
+    nacre_platform::clipboard::set_store(paths::config_dir());
     if let Err(e) = nacre_platform::clipboard::init() {
         log::line("clipboard", &format!("gagal: {e}"));
     }
     if let Err(e) = spotlight::init(&host.compositor) {
         log::line("spotlight", &format!("gagal: {e}"));
     }
+    updater::init();
     if let Err(e) = stage::init(&host.compositor) {
         log::line("stage", &format!("gagal: {e}"));
     }

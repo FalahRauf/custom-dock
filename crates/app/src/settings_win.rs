@@ -13,7 +13,6 @@ use windows::core::w;
 use windows::UI::Color;
 use windows::UI::Composition::{CompositionDrawingSurface, CompositionStretch, Compositor, ContainerVisual};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -84,11 +83,38 @@ enum Action {
     NotchSend,
     LyricsOnline,
     LyricsDir,
+    WinColors,
+    WinPower,
     Donate,
+    UpdateCheck,
+    UpdateAct,
+    UpdateNotes,
+    PillReminders,
+    PillDevices,
+    NotchGlow,
+    TodoHotkey,
     Close,
     Takeover,
     Dock(Behavior),
     Notch(Behavior),
+    Rail(Behavior),
+    Screen(u8, nacre_core::display::Screen),
+    Preset(nacre_core::theme::Preset),
+    Visualizer(nacre_core::theme::VisStyle),
+    Font(nacre_core::theme::FontChoice),
+    ReduceMotion,
+    Meeting,
+    Reveal(u8, nacre_core::settings::Reveal),
+    CapLayout(nacre_core::notch::glance::Layout),
+    CapDecor(nacre_core::notch::glance::Decor),
+    CapToggle(u8),
+    CapMove(u8, bool),
+    CapGrow,
+    ThemeUse(u8),
+    ThemeImport,
+    ThemeExport,
+    ThemeFolder,
+    Relaunch,
     Theme(Theme),
     Lang(Lang),
     Tab(u8),
@@ -101,6 +127,7 @@ enum Action {
     RailAutoHide,
     RailSmartHide,
     RailCorner,
+    WidgetArrange,
     VolumeHud,
     BarStyle(u8),
     HotCycle(usize),
@@ -157,6 +184,8 @@ enum RowDef {
     Thumbs(&'static str, Vec<(&'static str, Thumb, Action)>, usize),
     Radios(Vec<(&'static str, Action)>, usize),
     Text(&'static str, String, String, u8),
+    Order(&'static str, bool, u8, bool, bool),
+    Theme(String, String, u8, Option<Action>),
 }
 
 #[derive(Clone, Copy)]
@@ -165,16 +194,53 @@ enum Thumb {
     Icon(nacre_core::settings::IconStyle),
 }
 
+const ACCENT_KEEP: u8 = 254;
+
 const ACCENT_NAMES: [&str; 9] = ["Multiwarna", "Biru", "Ungu", "Merah Muda", "Merah", "Oranye", "Kuning", "Hijau", "Grafit"];
 
 fn row_label(r: &RowDef) -> &'static str {
     match r {
-        RowDef::Toggle(l, ..) | RowDef::Seg(l, ..) | RowDef::Slider(l, ..) | RowDef::Pick(l, ..) | RowDef::Swatches(l, ..) | RowDef::Thumbs(l, ..) | RowDef::Text(l, ..) => l,
-        RowDef::Radios(..) => "",
+        RowDef::Toggle(l, ..) | RowDef::Seg(l, ..) | RowDef::Slider(l, ..) | RowDef::Pick(l, ..) | RowDef::Swatches(l, ..) | RowDef::Thumbs(l, ..) | RowDef::Text(l, ..) | RowDef::Order(l, ..) => l,
+        RowDef::Radios(..) | RowDef::Theme(..) => "",
     }
 }
 
 const DONATE_URL: &str = "https://saweria.co/kreativadev";
+
+fn focus_label(name: &str, rest: bool) -> &'static str {
+    match (name, rest) {
+        ("Kerja", false) => "Kerja · fokus",
+        ("Kerja", true) => "Kerja · istirahat",
+        ("Belajar", false) => "Belajar · fokus",
+        ("Belajar", true) => "Belajar · istirahat",
+        ("Baca", false) => "Baca · fokus",
+        ("Baca", true) => "Baca · istirahat",
+        (_, false) => "Kustom · fokus",
+        (_, true) => "Kustom · istirahat",
+    }
+}
+
+fn screen_row(part: u8, cur: nacre_core::display::Screen) -> Option<RowDef> {
+    use nacre_core::display::Screen;
+    let count = nacre_platform::monitors::count().min(nacre_core::display::MAX_SCREENS as usize);
+    if count <= 1 && cur == Screen::Primary {
+        return None;
+    }
+    let names = ["Layar 1", "Layar 2", "Layar 3", "Layar 4"];
+    let mut opts = vec![(prefs::tr("Utama"), Action::Screen(part, Screen::Primary))];
+    for (i, n) in names.iter().enumerate().take(count.max(1)) {
+        opts.push((prefs::tr(n), Action::Screen(part, Screen::Nth(i as u8 + 1))));
+    }
+    let sel = match cur {
+        Screen::Primary => 0,
+        Screen::Nth(n) => (n as usize).min(opts.len() - 1),
+    };
+    Some(RowDef::Seg(prefs::tr("Tampilkan di"), opts, sel))
+}
+
+fn close_button(d: f32) -> (f32, f32, f32) {
+    (W * d - 44.0 * d, 13.0 * d, 28.0 * d)
+}
 
 fn user_name() -> String {
     std::env::var("USERNAME").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| "CustomDock".to_string())
@@ -219,6 +285,7 @@ pub fn open(comp: &Compositor) {
     if let Some(h) = existing {
         unsafe {
             let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = SetForegroundWindow(h);
         }
         return;
     }
@@ -231,7 +298,8 @@ pub fn open(comp: &Compositor) {
 fn create(comp: &Compositor) -> windows_core::Result<()> {
     let glass = side_glass(prefs::glass((10.0, 10.0), SIDE_RADIUS, Role::Themed));
     let mut popup = Popup::new(comp, w!("AbraSettings"), Some(proc), WINDOW_EX_STYLE(0), glass)?;
-    let dpi = unsafe { GetDpiForWindow(popup.hwnd) }.max(96) as f32 / 96.0;
+    let mon = nacre_platform::monitors::under_cursor();
+    let dpi = mon.scale();
     let gfx = Gfx::shared(comp)?;
     let tier = {
         let c = sys::conditions();
@@ -240,14 +308,25 @@ fn create(comp: &Compositor) -> windows_core::Result<()> {
     let _ = popup.panel.set_tier(tier);
     let _ = popup.panel.set_radius(24.0 * dpi);
     let mut win = Box::new(Win { popup, gfx, comp: comp.clone(), dpi, size: (0.0, 0.0), regions: vec![], cache: HashMap::new(), dragging: None, side: vec![], side_hover: None, side_scroll: 0.0, side_view: (0.0, 0.0), side_bar: None, side_drag: None, press: None, tab: 0, scroll: 0.0, content_h: 0.0, history: vec![0], hpos: 0, search: String::new(), search_focus: false, thumbs: HashMap::new(), edit: None, edit_buf: String::new(), frame: None, frame_key: (0, 0, false) });
+    if let Some(t) = std::env::var("NACRE_TEST_PAGE").ok().and_then(|v| v.parse::<u8>().ok()) {
+        win.tab = t;
+        win.history = vec![t];
+    }
     win.render();
-    let (sw, sh) = sys::screen_size();
+    if let Some(y) = std::env::var("NACRE_TEST_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
+        win.scroll = (y * win.dpi).min((win.content_h - 200.0 * win.dpi).max(0.0));
+        win.render();
+    }
+    let (sw, sh) = mon.area.size();
     let (w, h) = (win.size.0 as i32, win.size.1 as i32);
     let top = ((sh - h) / 2).clamp(12, (sh - h - 12).max(12));
-    log::line("settings", &format!("layar={sw}x{sh} jendela={w}x{h} atas={top}"));
-    win.popup.set_rect((sw - w) / 2, top, w, h)?;
+    log::line("settings", &format!("layar={sw}x{sh}@({},{}) jendela={w}x{h} atas={top}", mon.area.x, mon.area.y));
+    win.popup.set_rect(mon.area.x + (sw - w) / 2, mon.area.y + top, w, h)?;
     win.frame();
     win.popup.show();
+    unsafe {
+        let _ = SetForegroundWindow(win.popup.hwnd);
+    }
     prefs::listen(win.popup.hwnd);
     WIN.with(|s| *s.borrow_mut() = Some(win));
     Ok(())
@@ -453,6 +532,10 @@ impl Win {
             9 => (0.0, 60.0, " dp"),
             10 => (2.0, 10.0, ""),
             11 => (50.0, 200.0, "%"),
+            12 => (80.0, 130.0, "%"),
+            13 => (0.0, 40.0, " dp"),
+            20..=23 => (5.0, 180.0, " mnt"),
+            24..=27 => (0.0, 60.0, " mnt"),
             _ => (0.0, 100.0, "%"),
         }
     }
@@ -461,10 +544,10 @@ impl Win {
         let Some(f) = self.edit.take() else { return };
         let t = nacre_core::settings::ShortText::new(&self.edit_buf);
         prefs::update(|s| {
-            if f == 0 {
-                s.greet_name = t;
-            } else {
-                s.greet_text = t;
+            match f {
+                0 => s.greet_name = t,
+                2 => s.focus_name = t,
+                _ => s.greet_text = t,
             }
         });
         self.render();
@@ -559,7 +642,8 @@ impl Win {
                 RowDef::Swatches(label, sel) => {
                     self.text(c, label, lx, y + 13.0 * d, 13.5, 400, look.fg, 0.95, 0);
                     let (dia, gap) = (19.0 * d, 10.0 * d);
-                    let n = nacre_core::settings::ACCENTS.len() + 1;
+                    let custom = prefs::get().accent_rgb;
+                    let n = nacre_core::settings::ACCENTS.len() + 1 + usize::from(custom.is_some());
                     let total_w = n as f32 * (dia + gap) - gap;
                     let mut sx = rx - total_w;
                     let cy = y + 12.0 * d;
@@ -570,14 +654,16 @@ impl Win {
                             if let Some(s) = self.thumb_surface(key, px, px, || nacre_core::preview::multicolor(px)) {
                                 self.sprite(c, &s, sx, cy, dia, dia);
                             }
+                        } else if i > nacre_core::settings::ACCENTS.len() {
+                            self.rect(c, sx, cy, dia, dia, dia / 2.0, col(custom.unwrap_or([128, 128, 128]), 255));
                         } else {
                             self.rect(c, sx, cy, dia, dia, dia / 2.0, col(nacre_core::settings::ACCENTS[i - 1], 255));
                         }
                         if i == *sel {
                             self.rect(c, sx + dia * 0.32, cy + dia * 0.32, dia * 0.36, dia * 0.36, dia * 0.18, Color { A: 255, R: 255, G: 255, B: 255 });
-                            self.text(c, prefs::tr(ACCENT_NAMES[i]), sx + dia / 2.0, cy + dia + 5.0 * d, 10.5, 500, look.fg, 0.7, 1);
+                            self.text(c, prefs::tr(ACCENT_NAMES.get(i).copied().unwrap_or("Tema")), sx + dia / 2.0, cy + dia + 5.0 * d, 10.5, 500, look.fg, 0.7, 1);
                         }
-                        let v = if i == 0 { nacre_core::settings::ACCENT_MULTI } else { (i - 1) as u8 };
+                        let v = if i == 0 { nacre_core::settings::ACCENT_MULTI } else if i > nacre_core::settings::ACCENTS.len() { ACCENT_KEEP } else { (i - 1) as u8 };
                         self.region(sx - 2.0 * d, y, dia + 4.0 * d, rh, Action::Accent(v));
                         sx += dia + gap;
                     }
@@ -654,6 +740,57 @@ impl Win {
                     self.text(c, &shown, bx + 12.0 * d, by + (bh - 16.0 * d) / 2.0 - 1.0, 12.5, 500, look.fg, op, 0);
                     self.region(bx, y, bw, rh, Action::EditText(*field));
                 }
+                RowDef::Order(label, on, idx, up, down) => {
+                    self.text(c, label, lx, y + (rh - 17.0 * d) / 2.0, 13.5, 400, look.fg, if *on { 0.95 } else { 0.55 }, 0);
+                    let (tw, th) = (46.0 * d, 22.0 * d);
+                    let (tx, ty) = (rx - tw, y + (rh - th) / 2.0);
+                    self.rect(c, tx, ty, tw, th, th / 2.0, if *on { col(accent, 255) } else { col(look.fg, 60) });
+                    let knob = th - 4.0 * d;
+                    let kw = knob * 1.55;
+                    let kx = if *on { tx + tw - kw - 2.0 * d } else { tx + 2.0 * d };
+                    self.rect(c, kx, ty + 2.0 * d, kw, knob, knob / 2.0, Color { A: 255, R: 255, G: 255, B: 255 });
+                    self.region(x0, y, cw, rh, Action::CapToggle(*idx));
+                    if *on {
+                        let bs = 26.0 * d;
+                        let by = y + (rh - bs) / 2.0;
+                        for (k, (glyph, can, up_dir)) in [("\u{2191}", *up, true), ("\u{2193}", *down, false)].into_iter().enumerate() {
+                            let bx = tx - 12.0 * d - (2 - k) as f32 * (bs + 6.0 * d);
+                            self.rect(c, bx, by, bs, bs, bs / 2.0, col(look.fg, if can { 30 } else { 12 }));
+                            self.text(c, glyph, bx + bs / 2.0, by + (bs - 17.0 * d) / 2.0, 13.0, 600, look.fg, if can { 0.9 } else { 0.3 }, 1);
+                            if can {
+                                self.region(bx - 2.0 * d, y, bs + 4.0 * d, rh, Action::CapMove(*idx, up_dir));
+                            }
+                        }
+                    }
+                }
+                RowDef::Theme(name, detail, state, act) => {
+                    let ny = if detail.is_empty() { y + (rh - 17.0 * d) / 2.0 } else { y + 5.0 * d };
+                    self.text(c, name, lx, ny, 13.5, 500, look.fg, 0.95, 0);
+                    if !detail.is_empty() {
+                        self.text(c, detail, lx, y + 23.0 * d, 11.0, 400, look.fg, 0.55, 0);
+                    }
+                    let (badge, rgb): (&str, [u8; 3]) = match state {
+                        0 => (prefs::tr("Valid"), [48, 209, 88]),
+                        1 => (prefs::tr("Sebagian"), [255, 159, 10]),
+                        _ => (prefs::tr("Ditolak"), [255, 69, 58]),
+                    };
+                    let mut bx = rx;
+                    if let Some(a) = act {
+                        let label = prefs::tr("Pakai");
+                        let vw = (measure(label, &Style { px: (12.5 * d).round() as i32, weight: 500 }).0 as f32 + 32.0 * d).max(72.0 * d);
+                        let bh = 26.0 * d;
+                        let by = y + (rh - bh) / 2.0;
+                        self.rect(c, rx - vw, by, vw, bh, bh / 2.0, col(look.fg, 30));
+                        self.text(c, label, rx - vw / 2.0, by + (bh - 16.0 * d) / 2.0 - 1.0, 12.5, 500, look.fg, 1.0, 1);
+                        self.region(rx - vw, y, vw, rh, *a);
+                        bx = rx - vw - 10.0 * d;
+                    }
+                    let bw = measure(badge, &Style { px: (11.0 * d).round() as i32, weight: 600 }).0 as f32 + 18.0 * d;
+                    let bh = 20.0 * d;
+                    let by = y + (rh - bh) / 2.0;
+                    self.rect(c, bx - bw, by, bw, bh, bh / 2.0, col(rgb, 40));
+                    self.text(c, badge, bx - bw / 2.0, by + (bh - 14.0 * d) / 2.0 - 1.0, 11.0, 600, rgb, 1.0, 1);
+                }
                 RowDef::Pick(label, value, act) => {
                     self.text(c, label, lx, y + (rh - 17.0 * d) / 2.0, 13.5, 400, look.fg, 0.95, 0);
                     let vw = (measure(value, &Style { px: (12.5 * d).round() as i32, weight: 500 }).0 as f32 + 44.0 * d).max(96.0 * d);
@@ -671,6 +808,75 @@ impl Win {
     }
 
     fn page(&self, page: u8) -> Vec<(Option<&'static str>, Vec<RowDef>)> {
+        let mut groups = self.page_rows(page);
+        let s = prefs::get();
+        let (part, cur, at) = match page {
+            1 => (0u8, s.deck_screen, 2),
+            2 => (2, s.notch_screen, 3),
+            3 => (1, s.rail_screen, 2),
+            8 => (3, s.widget_screen, 0),
+            _ => return groups,
+        };
+        if page == 2 {
+            let names = ["Kerja", "Belajar", "Baca", "Kustom"];
+            let mut rows = vec![RowDef::Text(prefs::tr("Nama fokus kustom"), s.focus_name.as_str().to_string(), prefs::tr("Kustom").to_string(), 2)];
+            for (i, n) in names.iter().enumerate() {
+                rows.push(RowDef::Slider(prefs::tr(focus_label(n, false)), s.focus_mins[i], 20 + i as u8));
+                rows.push(RowDef::Slider(prefs::tr(focus_label(n, true)), s.break_mins[i], 24 + i as u8));
+            }
+            groups.push((Some(prefs::tr("Sesi fokus")), rows));
+            groups.push((Some(prefs::tr("Rapat")), vec![RowDef::Toggle(prefs::tr("Pengingat rapat dari Kalender Windows"), s.meeting_companion, Action::Meeting)]));
+            if s.notch_idle == 0 {
+                use nacre_core::notch::glance::{Decor, Layout};
+                let mut rows = vec![
+                    RowDef::Seg(prefs::tr("Tata letak"), vec![(prefs::tr("Bergantian"), Action::CapLayout(Layout::Rotate)), (prefs::tr("Berdampingan"), Action::CapLayout(Layout::Split))], usize::from(s.capsule_layout == Layout::Split)),
+                    RowDef::Seg(
+                        prefs::tr("Hiasan"),
+                        vec![(prefs::tr("Tidak ada"), Action::CapDecor(Decor::None)), (prefs::tr("Titik aksen"), Action::CapDecor(Decor::Dot)), (prefs::tr("Kilau tepi"), Action::CapDecor(Decor::Edge))],
+                        match s.capsule_decor {
+                            Decor::None => 0,
+                            Decor::Dot => 1,
+                            Decor::Edge => 2,
+                        },
+                    ),
+                ];
+                if s.capsule_layout == Layout::Split && s.notch_scale < nacre_core::notch::glance::SPLIT_MIN_SCALE {
+                    rows.push(RowDef::Pick(prefs::tr("Visor kecil: modul tampil satu per satu"), prefs::tr("Besarkan").to_string(), Action::CapGrow));
+                }
+                let on = s.capsule.on as usize;
+                for (i, it) in s.capsule.order.iter().enumerate() {
+                    rows.push(RowDef::Order(prefs::tr(it.title()), i < on, i as u8, i < on && i > 0, i + 1 < on));
+                }
+                let at = groups.iter().position(|g| g.0 == Some(prefs::tr("Saat Visor diam"))).map_or(groups.len(), |i| i + 1);
+                groups.insert(at, (Some(prefs::tr("Modul Capsule")), rows));
+            }
+        }
+        if let Some(row) = screen_row(part, cur) {
+            if let Some(g) = groups.first_mut() {
+                let at = at.min(g.1.len());
+                g.1.insert(at, row);
+            }
+        }
+        if part < 3 {
+            use nacre_core::settings::Reveal;
+            let cur = match part {
+                0 => s.dock_reveal,
+                1 => s.rail_reveal,
+                _ => s.notch_reveal,
+            };
+            let row = RowDef::Seg(
+                prefs::tr("Kepekaan"),
+                Reveal::ALL.iter().map(|r| (prefs::tr(r.title()), Action::Reveal(part, *r))).collect(),
+                Reveal::ALL.iter().position(|r| *r == cur).unwrap_or(0),
+            );
+            if let Some(g) = groups.first_mut() {
+                g.1.push(row);
+            }
+        }
+        groups
+    }
+
+    fn page_rows(&self, page: u8) -> Vec<(Option<&'static str>, Vec<RowDef>)> {
         let s = prefs::get();
         let behaviors = |dock: bool| -> Vec<(&'static str, Action)> {
             [(prefs::tr("Tetap"), Behavior::Fixed), (prefs::tr("Menimpa"), Behavior::Overlay), (prefs::tr("Pintar"), Behavior::Smart)]
@@ -685,7 +891,7 @@ impl Win {
         };
         match page {
             0 => vec![
-                (None, vec![RowDef::Seg(prefs::tr("Bahasa"), vec![("Indonesia", Action::Lang(Lang::Id)), ("English", Action::Lang(Lang::En))], if s.lang == Lang::Id { 0 } else { 1 })]),
+                (None, vec![RowDef::Seg(prefs::tr("Bahasa"), vec![("Indonesia", Action::Lang(Lang::Id)), ("English", Action::Lang(Lang::En)), ("Español", Action::Lang(Lang::Es))], match s.lang { Lang::Id => 0, Lang::En => 1, Lang::Es => 2 })]),
                 (
                     Some(prefs::tr("Sistem")),
                     vec![
@@ -703,6 +909,31 @@ impl Win {
                         RowDef::Toggle(prefs::tr("Bayangan halus di bawah jendela aktif"), s.win_shadow, Action::WinShadow),
                         RowDef::Toggle(prefs::tr("Pop-up volume & kecerahan CustomDock"), s.volume_hud, Action::VolumeHud),
                     ],
+                ),
+                (
+                    Some(prefs::tr("Tentang")),
+                    {
+                        use crate::updater::Phase;
+                        let ver: &'static str = match s.lang {
+                            Lang::Id => concat!("Versi ", env!("CARGO_PKG_VERSION"), " \u{00B7} Early Access"),
+                            Lang::En => concat!("Version ", env!("CARGO_PKG_VERSION"), " \u{00B7} Early Access"),
+                            Lang::Es => concat!("Versión ", env!("CARGO_PKG_VERSION"), " \u{00B7} Acceso anticipado"),
+                        };
+                        let button = match crate::updater::phase() {
+                            Phase::Idle => prefs::tr("Periksa pembaruan").to_string(),
+                            Phase::Checking => prefs::tr("Memeriksa\u{2026}").to_string(),
+                            Phase::Latest => prefs::tr("Sudah terbaru").to_string(),
+                            Phase::Available(r) if crate::updater::installed() => format!("{} {}", prefs::tr("Perbarui ke"), r.version),
+                            Phase::Available(r) => format!("{} {}", prefs::tr("Unduh"), r.version),
+                            Phase::Downloading(v) => format!("{} {v}\u{2026}", prefs::tr("Mengunduh")),
+                            Phase::Failed(e) => format!("{} \u{00B7} {e}", prefs::tr("Coba lagi")),
+                        };
+                        vec![
+                            RowDef::Pick(ver, button, Action::UpdateAct),
+                            RowDef::Toggle(prefs::tr("Periksa pembaruan otomatis"), s.update_check, Action::UpdateCheck),
+                            RowDef::Pick(prefs::tr("Catatan rilis"), prefs::tr("Buka").to_string(), Action::UpdateNotes),
+                        ]
+                    },
                 ),
             ],
             1 => vec![
@@ -734,9 +965,18 @@ impl Win {
                     RowDef::Toggle(prefs::tr("Aktifkan Visor"), s.notch_enabled, Action::NotchOn),
                     RowDef::Seg(prefs::tr("Bentuk"), vec![(prefs::tr("Visor"), Action::NotchShape(false)), (prefs::tr("Capsule"), Action::NotchShape(true))], if s.notch_island { 1 } else { 0 }),
                     RowDef::Seg(prefs::tr("Perilaku"), behaviors(false), beh_idx(s.notch)),
+                    RowDef::Slider(prefs::tr("Ukuran Visor"), s.notch_scale, 12),
+                    RowDef::Seg(
+                        prefs::tr("Visualizer musik"),
+                        nacre_core::theme::VisStyle::ALL.iter().map(|v| (prefs::tr(v.title()), Action::Visualizer(*v))).collect(),
+                        nacre_core::theme::VisStyle::ALL.iter().position(|v| *v == s.visualizer).unwrap_or(0),
+                    ),
                     RowDef::Slider(prefs::tr("Kebulatan sudut"), s.notch_round, 3),
-                    RowDef::Toggle(prefs::tr("Buka otomatis saat kursor di Visor"), s.notch_hover_open, Action::HoverOpen),
-                ],
+                ]
+                .into_iter()
+                .chain(s.notch_island.then(|| RowDef::Slider(prefs::tr("Jarak dari tepi atas"), s.island_gap, 13)))
+                .chain(std::iter::once(RowDef::Toggle(prefs::tr("Buka otomatis saat kursor di Visor"), s.notch_hover_open, Action::HoverOpen)))
+                .collect(),
             ), (
                 Some(prefs::tr("Saat Visor diam")),
                 {
@@ -770,6 +1010,14 @@ impl Win {
                     RowDef::Toggle(prefs::tr("Tampilkan unduhan (Store, Steam, peramban)"), s.notch_downloads, Action::NotchDownloads),
                     RowDef::Toggle(prefs::tr("Kirim ke HP lewat QR (Wi-Fi yang sama)"), s.notch_send, Action::NotchSend),
                 ],
+            ), (
+                Some(prefs::tr("Pill & Konteks")),
+                vec![
+                    RowDef::Toggle(prefs::tr("Pengingat tugas"), s.pill_reminders, Action::PillReminders),
+                    RowDef::Toggle(prefs::tr("Shortcut Ctrl+Alt+N untuk menambah tugas"), s.todo_hotkey, Action::TodoHotkey),
+                    RowDef::Toggle(prefs::tr("Perangkat Bluetooth & flashdisk tersambung"), s.pill_devices, Action::PillDevices),
+                    RowDef::Toggle(prefs::tr("Aurora warna album saat musik main"), s.notch_glow, Action::NotchGlow),
+                ],
             )],
             3 => {
                 let cur = if s.menubar_material {
@@ -788,6 +1036,14 @@ impl Win {
                         RowDef::Toggle(prefs::tr("Aktifkan Rail"), s.menubar, Action::MenuBarOn),
                         RowDef::Toggle(prefs::tr("Rail di pojok kanan bawah (gaya taskbar Windows)"), s.rail_corner, Action::RailCorner),
                         RowDef::Seg(
+                            prefs::tr("Perilaku"),
+                            [(prefs::tr("Tetap"), Behavior::Fixed), (prefs::tr("Menimpa"), Behavior::Overlay), (prefs::tr("Pintar"), Behavior::Smart)]
+                                .into_iter()
+                                .map(|(t, b)| (t, Action::Rail(b)))
+                                .collect(),
+                            beh_idx(s.rail),
+                        ),
+                        RowDef::Seg(
                             prefs::tr("Latar Rail"),
                             vec![(prefs::tr("Transparan"), Action::BarStyle(0)), (prefs::tr("Terang"), Action::BarStyle(1)), (prefs::tr("Gelap"), Action::BarStyle(2)), (prefs::tr("Material"), Action::BarStyle(3))],
                             cur,
@@ -795,8 +1051,8 @@ impl Win {
                         RowDef::Toggle(prefs::tr("Jam 24 jam"), s.clock_24h, Action::Clock24),
                         RowDef::Toggle(prefs::tr("Sembunyikan Rail otomatis"), s.menubar_autohide, Action::RailAutoHide),
                         RowDef::Toggle(prefs::tr("Smart: sembunyi hanya saat jendela penuh"), s.menubar_smart_hide, Action::RailSmartHide),
-                        RowDef::Slider(prefs::tr("Blur Rail"), s.rail_blur, 12),
-                        RowDef::Slider(prefs::tr("Transparansi Rail"), s.rail_transparency, 13),
+                        RowDef::Slider(prefs::tr("Blur Rail"), s.rail_blur, 30),
+                        RowDef::Slider(prefs::tr("Transparansi Rail"), s.rail_transparency, 31),
                         RowDef::Seg(
                             prefs::tr("Persentase baterai"),
                             vec![(prefs::tr("Di dalam"), Action::BatteryPct(1)), (prefs::tr("Di luar"), Action::BatteryPct(2)), (prefs::tr("Sembunyi"), Action::BatteryPct(0))],
@@ -838,7 +1094,7 @@ impl Win {
                     IconStyle::Clear => 2,
                     IconStyle::Tinted => 3,
                 };
-                let accent_idx = if s.accent == nacre_core::settings::ACCENT_MULTI { 0 } else { s.accent as usize + 1 };
+                let accent_idx = if s.accent_rgb.is_some() { nacre_core::settings::ACCENTS.len() + 1 } else if s.accent == nacre_core::settings::ACCENT_MULTI { 0 } else { s.accent as usize + 1 };
                 let mut theme = vec![
                     RowDef::Swatches(prefs::tr("Warna"), accent_idx),
                     RowDef::Thumbs(
@@ -873,7 +1129,30 @@ impl Win {
                     113..=137 => 1,
                     _ => 2,
                 };
+                let mut glass_rows = vec![
+                    RowDef::Seg(prefs::tr("Material"), mat_opts(true), mat_idx(s.dock_material)),
+                    RowDef::Seg(prefs::tr("Material Visor"), mat_opts(false), mat_idx(s.notch_material)),
+                    RowDef::Slider(prefs::tr("Tingkat blur"), s.blur, 0),
+                    RowDef::Slider(prefs::tr("Transparansi"), s.transparency, 1),
+                    RowDef::Toggle(prefs::tr("Refraksi tepi kaca (Deck)"), s.refraction, Action::Refraction),
+                ];
+                {
+                    let c = sys::conditions();
+                    if !c.transparency {
+                        glass_rows.insert(0, RowDef::Pick(prefs::tr("Efek transparansi Windows mati, Deck tampil solid"), prefs::tr("Nyalakan").to_string(), Action::WinColors));
+                    } else if c.battery_saver {
+                        glass_rows.insert(0, RowDef::Pick(prefs::tr("Penghemat baterai aktif, Deck tampil solid"), prefs::tr("Buka").to_string(), Action::WinPower));
+                    }
+                }
                 vec![
+                    (
+                        None,
+                        vec![RowDef::Seg(
+                            prefs::tr("Preset"),
+                            nacre_core::theme::Preset::ALL.iter().map(|p| (prefs::tr(p.title()), Action::Preset(*p))).collect(),
+                            nacre_core::theme::Preset::ALL.iter().position(|p| *p == s.preset).unwrap_or(0),
+                        )],
+                    ),
                     (
                         None,
                         vec![RowDef::Seg(
@@ -895,16 +1174,43 @@ impl Win {
                         )],
                     ),
                     (Some(prefs::tr("Tema")), theme),
-                    (
-                        Some(prefs::tr("Kaca")),
-                        vec![
-                            RowDef::Seg(prefs::tr("Material"), mat_opts(true), mat_idx(s.dock_material)),
-                            RowDef::Seg(prefs::tr("Material Visor"), mat_opts(false), mat_idx(s.notch_material)),
-                            RowDef::Slider(prefs::tr("Tingkat blur"), s.blur, 0),
-                            RowDef::Slider(prefs::tr("Transparansi"), s.transparency, 1),
-                            RowDef::Toggle(prefs::tr("Refraksi tepi kaca (Deck)"), s.refraction, Action::Refraction),
-                        ],
-                    ),
+                    (Some(prefs::tr("Kaca")), glass_rows),
+                    (Some(prefs::tr("Huruf dan gerak")), {
+                        use nacre_core::theme::FontChoice;
+                        let mut rows = vec![
+                            RowDef::Seg(prefs::tr("Font"), FontChoice::ALL.iter().map(|f| (f.title(), Action::Font(*f))).collect(), FontChoice::ALL.iter().position(|f| *f == s.font).unwrap_or(0)),
+                            RowDef::Toggle(prefs::tr("Kurangi gerakan"), s.reduce_motion, Action::ReduceMotion),
+                        ];
+                        if s.font != prefs::launch_font() {
+                            rows.insert(1, RowDef::Pick(prefs::tr("Font baru berlaku setelah CustomDock dibuka ulang"), prefs::tr("Buka ulang").to_string(), Action::Relaunch));
+                        }
+                        rows
+                    }),
+                    (Some(prefs::tr("Tema komunitas")), {
+                        let mut rows: Vec<RowDef> = crate::themes::list()
+                            .iter()
+                            .enumerate()
+                            .map(|(i, t)| {
+                                let (detail, state) = match &t.status {
+                                    crate::themes::Status::Valid => (if t.author.is_empty() { String::new() } else { format!("{} {}", prefs::tr("oleh"), t.author) }, 0u8),
+                                    crate::themes::Status::Partial(n) => (format!("{n} {}", prefs::tr("kunci diabaikan")), 1),
+                                    crate::themes::Status::Rejected(r) => (prefs::tr(r.reason()).to_string(), 2),
+                                };
+                                RowDef::Theme(t.name.clone(), detail, state, (state < 2).then_some(Action::ThemeUse(i as u8)))
+                            })
+                            .collect();
+                        if let Some((name, why)) = crate::themes::notice() {
+                            rows.insert(0, RowDef::Theme(name, prefs::tr(why.reason()).to_string(), 2, None));
+                        }
+                        if rows.is_empty() {
+                            rows.push(RowDef::Pick(prefs::tr("Belum ada tema"), prefs::tr("Buka folder").to_string(), Action::ThemeFolder));
+                        } else {
+                            rows.push(RowDef::Pick(prefs::tr("Folder tema"), prefs::tr("Buka folder").to_string(), Action::ThemeFolder));
+                        }
+                        rows.push(RowDef::Pick(prefs::tr("Impor tema (.abratheme)"), prefs::tr("Pilih berkas").to_string(), Action::ThemeImport));
+                        rows.push(RowDef::Pick(prefs::tr("Bagikan tampilanku sebagai tema"), prefs::tr("Ekspor").to_string(), Action::ThemeExport));
+                        rows
+                    }),
                 ]
             }
             5 => vec![
@@ -942,6 +1248,7 @@ impl Win {
                 None,
                 vec![
                     RowDef::Seg(prefs::tr("Material widget"), vec![(prefs::tr("Original"), Action::WidgetStyle(0)), (prefs::tr("Crystal"), Action::WidgetStyle(1))], s.widget_style.min(1) as usize),
+                    RowDef::Toggle(prefs::tr("Susun widget otomatis"), s.widget_arrange, Action::WidgetArrange),
                     RowDef::Pick(prefs::tr("Widget desktop"), prefs::tr("Tambah widget").to_string(), Action::WidgetGallery),
                 ],
             )],
@@ -964,6 +1271,10 @@ impl Win {
             self.rect(c, cx - 6.0 * d, cy - 6.0 * d, 12.0 * d, 12.0 * d, 6.0 * d, col(*rgb, 255));
         }
         self.region_fixed(18.0 * d, 17.0 * d, 20.0 * d, 20.0 * d, Action::Close);
+        let (bx, by, bs) = close_button(d);
+        self.rect(c, bx, by, bs, bs, bs / 2.0, col(look.fg, 22));
+        self.glyph_icon(c, "\u{E711}", bx + bs / 2.0, by + bs / 2.0, 11.0, look.fg);
+        self.region_fixed(bx, by, bs, bs, Action::Close);
 
         let (fx, fy, fw, fh) = (16.0 * d, 48.0 * d, (SIDEBAR_W - 32.0) * d, 30.0 * d);
         self.rect(c, fx, fy, fw, fh, 9.0 * d, col(look.fg, if self.search_focus { 36 } else { 22 }));
@@ -1203,8 +1514,12 @@ impl Win {
                 9 => s.stage_gap = v,
                 10 => s.stage_count = v,
                 11 => s.stage_speed = v,
-                12 => s.rail_blur = v,
-                13 => s.rail_transparency = v,
+                30 => s.rail_blur = v,
+                31 => s.rail_transparency = v,
+                12 => s.notch_scale = v,
+                13 => s.island_gap = v,
+                20..=23 => s.focus_mins[(id - 20) as usize] = v.clamp(5, 180),
+                24..=27 => s.break_mins[(id - 24) as usize] = v.min(60),
                 _ => s.dock_margin = v,
             }
         });
@@ -1241,6 +1556,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let (px, py) = ((lp.0 as i16) as i32, ((lp.0 >> 16) as i16) as i32);
             let drag = with_win(|w| {
                 let d = w.dpi;
+                let (bx, by, bs) = close_button(d);
+                let (lx, ly) = ((px - r.left) as f32, (py - r.top) as f32);
+                if lx >= bx && lx < bx + bs && ly >= by && ly < by + bs {
+                    return false;
+                }
                 py - r.top < (VIEW_TOP * d) as i32 && px - r.left > ((CONTENT_X + 70.0) * d) as i32
             })
             .unwrap_or(false);
@@ -1267,6 +1587,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_LBUTTONDOWN => {
             let (x, y) = xy(lp);
+            if GetForegroundWindow() != hwnd {
+                let _ = SetForegroundWindow(hwnd);
+            }
             let grabbed = with_win(|w| {
                 let Some((r, th)) = w.side_bar else { return false };
                 if !(x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3) {
@@ -1370,6 +1693,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     return;
                 }
                 if !w.search_focus {
+                    if vk == 0x1B {
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE_SELF, WPARAM(0), LPARAM(0));
+                    }
                     return;
                 }
                 match vk {
@@ -1435,7 +1761,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                                 w.commit_edit();
                             }
                             let s = prefs::get();
-                            w.edit_buf = if f == 0 { s.greet_name.as_str().to_string() } else { s.greet_text.as_str().to_string() };
+                            w.edit_buf = match f {
+                                0 => s.greet_name.as_str().to_string(),
+                                2 => s.focus_name.as_str().to_string(),
+                                _ => s.greet_text.as_str().to_string(),
+                            };
                             w.edit = Some(f);
                             w.render();
                         }
@@ -1449,6 +1779,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 Some(Action::NotchSend) => prefs::update(|s| s.notch_send = !s.notch_send),
                 Some(Action::LyricsOnline) => prefs::update(|s| s.lyrics_online = !s.lyrics_online),
                 Some(Action::Donate) => nacre_platform::launch::open(DONATE_URL),
+                Some(Action::UpdateCheck) => prefs::update(|s| s.update_check = !s.update_check),
+                Some(Action::UpdateNotes) => crate::updater::open_release_notes(),
+                Some(Action::UpdateAct) => match crate::updater::phase() {
+                    crate::updater::Phase::Available(_) => crate::updater::install(),
+                    crate::updater::Phase::Downloading(_) => {}
+                    _ => crate::updater::check_now(),
+                },
+                Some(Action::PillReminders) => prefs::update(|s| s.pill_reminders = !s.pill_reminders),
+                Some(Action::PillDevices) => prefs::update(|s| s.pill_devices = !s.pill_devices),
+                Some(Action::NotchGlow) => prefs::update(|s| s.notch_glow = !s.notch_glow),
+                Some(Action::TodoHotkey) => prefs::update(|s| s.todo_hotkey = !s.todo_hotkey),
                 Some(Action::MenuLogoPick) => {
                     let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     let picked = nacre_platform::pick::open_file(prefs::tr("Pilih gambar"), &[(prefs::tr("Gambar logo"), "*.png;*.jpg;*.jpeg;*.bmp;*.ico;*.gif;*.webp;*.tif;*.tiff")]);
@@ -1473,6 +1814,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     let _ = std::fs::create_dir_all(&dir);
                     nacre_platform::launch::open(&dir.to_string_lossy());
                 }
+                Some(Action::WinColors) => nacre_platform::launch::open("ms-settings:personalization-colors"),
+                Some(Action::WinPower) => nacre_platform::launch::open("ms-settings:batterysaver"),
                 Some(Action::Search) => {
                     with_win(|w| {
                         w.search_focus = true;
@@ -1507,6 +1850,43 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 Some(Action::Takeover) => prefs::update(|s| s.takeover = !s.takeover),
                 Some(Action::Dock(b)) => prefs::update(|s| s.dock = b),
                 Some(Action::Notch(b)) => prefs::update(|s| s.notch = b),
+                Some(Action::Rail(b)) => prefs::update(|s| s.rail = b),
+                Some(Action::Preset(p)) => prefs::update(|s| nacre_core::theme::apply(s, p)),
+                Some(Action::Visualizer(v)) => prefs::update(|s| s.visualizer = v),
+                Some(Action::Font(f)) => prefs::update(|s| s.font = f),
+                Some(Action::ReduceMotion) => prefs::update(|s| s.reduce_motion = !s.reduce_motion),
+                Some(Action::Meeting) => prefs::update(|s| s.meeting_companion = !s.meeting_companion),
+                Some(Action::Reveal(part, r)) => prefs::update(|s| match part {
+                    0 => s.dock_reveal = r,
+                    1 => s.rail_reveal = r,
+                    _ => s.notch_reveal = r,
+                }),
+                Some(Action::CapLayout(l)) => prefs::update(|s| s.capsule_layout = l),
+                Some(Action::CapDecor(d)) => prefs::update(|s| s.capsule_decor = d),
+                Some(Action::CapToggle(i)) => prefs::update(|s| s.capsule.toggle(i as usize)),
+                Some(Action::CapMove(i, up)) => prefs::update(|s| s.capsule.shift(i as usize, up)),
+                Some(Action::CapGrow) => prefs::update(|s| s.notch_scale = s.notch_scale.max(nacre_core::notch::glance::SPLIT_MIN_SCALE)),
+                Some(Action::ThemeUse(i)) => crate::themes::apply(i as usize),
+                Some(Action::ThemeFolder) => nacre_platform::launch::open(&crate::themes::dir().to_string_lossy()),
+                Some(Action::ThemeImport) => {
+                    if let Some(path) = nacre_platform::pick::open_file(prefs::tr("Impor tema"), &[(prefs::tr("Tema CustomDock"), "*.abratheme")]) {
+                        crate::themes::import(std::path::Path::new(&path));
+                        with_win(|w| w.render());
+                    }
+                }
+                Some(Action::ThemeExport) => {
+                    if let Some(path) = crate::themes::export() {
+                        nacre_platform::launch::show("explorer.exe", &format!("/select,\"{}\"", path.display()));
+                        with_win(|w| w.render());
+                    }
+                }
+                Some(Action::Relaunch) => crate::mainwin::relaunch(),
+                Some(Action::Screen(part, v)) => prefs::update(|s| match part {
+                    0 => s.deck_screen = v,
+                    1 => s.rail_screen = v,
+                    2 => s.notch_screen = v,
+                    _ => s.widget_screen = v,
+                }),
                 Some(Action::Theme(t)) => prefs::update(|s| s.theme = t),
                 Some(Action::Lang(l)) => prefs::update(|s| s.lang = l),
                 Some(Action::WinShadow) => prefs::update(|s| s.win_shadow = !s.win_shadow),
@@ -1524,7 +1904,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 Some(Action::StageRight(r)) => prefs::update(|s| s.stage_right = r),
                 Some(Action::StageIcons(m)) => prefs::update(|s| s.stage_icons = m),
                 Some(Action::MacKeys) => prefs::update(|s| s.mac_shortcuts = !s.mac_shortcuts),
-                Some(Action::Accent(i)) => prefs::update(|s| s.accent = i),
+                Some(Action::Accent(ACCENT_KEEP)) => {}
+                Some(Action::Accent(i)) => prefs::update(|s| {
+                    s.accent = i;
+                    s.accent_rgb = None;
+                }),
                 Some(Action::IconStyle(m)) => prefs::update(|s| {
                     s.icon_style = match m {
                         0 => nacre_core::settings::IconStyle::Default,
@@ -1564,6 +1948,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 Some(Action::Clock24) => prefs::update(|s| s.clock_24h = !s.clock_24h),
                 Some(Action::RailAutoHide) => prefs::update(|s| s.menubar_autohide = !s.menubar_autohide),
                 Some(Action::RailSmartHide) => prefs::update(|s| s.menubar_smart_hide = !s.menubar_smart_hide),
+                Some(Action::WidgetArrange) => prefs::update(|s| s.widget_arrange = !s.widget_arrange),
                 Some(Action::RailCorner) => prefs::update(|s| s.rail_corner = !s.rail_corner),
                 Some(Action::DockOn) => prefs::update(|s| s.dock_enabled = !s.dock_enabled),
                 Some(Action::NotchOn) => prefs::update(|s| s.notch_enabled = !s.notch_enabled),
@@ -1586,6 +1971,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let base = nacre_ui::glass::GlassParams::dark((10.0, 10.0), 24.0 * w.dpi);
                 let _ = w.popup.panel.set_params(side_glass(prefs::apply(base, &themed)));
             });
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE_SELF, WPARAM(0), LPARAM(0));
             LRESULT(0)
         }
         WM_CLOSE_SELF => {
