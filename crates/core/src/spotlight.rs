@@ -60,7 +60,6 @@ pub const ACTIONS: &[ActionDef] = &[
     ActionDef { id: "lock", title: "Kunci Layar", app: "Sistem", default_key: "lk" },
     ActionDef { id: "desktop", title: "Tampilkan Desktop", app: "Sistem", default_key: "" },
     ActionDef { id: "dark", title: "Ganti Mode Gelap", app: "CustomDock", default_key: "dm" },
-    ActionDef { id: "stage", title: "Nyalakan/Matikan Scene", app: "CustomDock", default_key: "sm" },
     ActionDef { id: "mission", title: "Overview", app: "CustomDock", default_key: "mc" },
     ActionDef { id: "calc", title: "Buka Kalkulator", app: "Kalkulator", default_key: "ca" },
     ActionDef { id: "taskmgr", title: "Buka Task Manager", app: "Sistem", default_key: "" },

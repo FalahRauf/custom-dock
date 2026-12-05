@@ -815,7 +815,7 @@ impl Dock {
         // Kalau dibangun ulang saat kursor masih di atas dock (mis. ada jendela dibuka/ditutup),
         // pertahankan zoom & posisi kursor supaya tidak macet setengah jalan.
         let hovering = self.tracking && self.cursor.is_some();
-        if hovering {
+        if hovering && crate::prefs::get().dock_bubble {
             let _ = self.panel.set_live(true);
         }
         self.k_on = hovering;
@@ -1001,6 +1001,9 @@ impl Dock {
 
     fn apply_prefs(&mut self) {
         let s = crate::prefs::get();
+        if !s.dock_bubble {
+            let _ = self.panel.set_live(false);
+        }
         let key = (s.icon_style, s.icon_tint, s.icon_pack, crate::prefs::icon_dark());
         if key != self.icon_key {
             self.icon_key = key;
@@ -1434,9 +1437,9 @@ impl Dock {
         if let Some(it) = &info.item {
             items.push(menu::Item::action(CMD_OPEN, crate::prefs::tr("Buka"), true));
             let can_pin = it.pinned || !it.path.contains('?');
-            items.push(menu::Item::action(CMD_PIN, crate::prefs::tr(if it.pinned { "Hapus dari Deck" } else { "Simpan di Deck" }), can_pin));
+            items.push(menu::Item::action(CMD_PIN, crate::prefs::tr(if it.pinned { "Hapus dari Taskbar" } else { "Simpan di Taskbar" }), can_pin));
             if !it.pinned && !it.running() {
-                items.push(menu::Item::action(CMD_FORGET, crate::prefs::tr("Hapus dari Deck"), true));
+                items.push(menu::Item::action(CMD_FORGET, crate::prefs::tr("Hapus dari Taskbar"), true));
             }
             items.push(menu::Item::action(CMD_ICON, crate::prefs::tr("Ubah ikon…"), true));
             if custom_icons::has(&it.path) {
@@ -1460,7 +1463,7 @@ impl Dock {
         }
         let general = info.item.is_none() && !info.trash && (info.special.is_none() || info.special == Some(START_KEY));
         if general {
-            items.push(menu::Item::action(CMD_ADD, crate::prefs::tr("Tambah app ke Deck…"), true));
+            items.push(menu::Item::action(CMD_ADD, crate::prefs::tr("Tambah app ke Taskbar…"), true));
             items.push(menu::Item::action(CMD_SETTINGS, crate::prefs::tr("Pengaturan CustomDock…"), true));
             items.push(menu::Item::separator());
             items.push(menu::Item::action(CMD_QUIT, crate::prefs::tr("Keluar dari CustomDock"), true));
@@ -1919,7 +1922,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     if TrackMouseEvent(&mut t).is_ok() {
                         d.tracking = true;
                         kill(hwnd, TIMER_IDLEGLASS);
-                        let _ = d.panel.set_live(true);
+                        if crate::prefs::get().dock_bubble {
+                            let _ = d.panel.set_live(true);
+                        }
                         timer(hwnd, TIMER_HOVERWATCH, 250);
                         d.update_visibility();
                     }

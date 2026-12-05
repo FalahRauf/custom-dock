@@ -726,6 +726,12 @@ impl GlassPanel {
                 list.push((g.cast()?, "Offset.X", x.clone()));
                 list.push((g.cast()?, "Size.X", w.clone()));
             }
+            // Kaca diam juga ikut melebar saat ikon membesar (dipakai kalau gelembung dimatikan).
+            list.push((b.idle_clip_geo.cast()?, "Offset.X", x.clone()));
+            list.push((b.idle_clip_geo.cast()?, "Size.X", w.clone()));
+            let t = IDLE_RIM_T / 2.0;
+            list.push((b.idle_rim_geo.cast()?, "Offset.X", make(&format!("({x_expr}) + {t:.3}"))?));
+            list.push((b.idle_rim_geo.cast()?, "Size.X", make(&format!("({w_expr}) - {:.3}", 2.0 * t))?));
             *b.anims.borrow_mut() = list;
             b.restart()?;
         }

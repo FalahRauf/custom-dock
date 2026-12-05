@@ -24,14 +24,13 @@ pub enum Kind {
     Camera,
 }
 
-pub const ALL: [Kind; 20] = [
+pub const ALL: [Kind; 19] = [
     Kind::Wifi,
     Kind::Bluetooth,
     Kind::Hotspot,
     Kind::Share,
     Kind::Airplane,
     Kind::NowPlaying,
-    Kind::Stage,
     Kind::Mirror,
     Kind::Focus,
     Kind::DarkMode,
@@ -209,7 +208,7 @@ pub fn cells_for(span: f32, cell: f32, gap: f32) -> usize {
 }
 
 pub fn default_layout() -> Vec<Kind> {
-    vec![Kind::Wifi, Kind::NowPlaying, Kind::Bluetooth, Kind::Share, Kind::Stage, Kind::Mission, Kind::DarkMode, Kind::Screenshot, Kind::Focus, Kind::Display, Kind::Sound]
+    vec![Kind::Wifi, Kind::NowPlaying, Kind::Bluetooth, Kind::Share, Kind::Mission, Kind::DarkMode, Kind::Screenshot, Kind::Focus, Kind::Display, Kind::Sound]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,11 +326,11 @@ mod tests {
         assert_eq!(cells_for(10.0, 82.0, 14.0), 1);
         let mut sizes = HashMap::new();
         sizes.insert(Kind::Focus, Size::L);
-        sizes.insert(Kind::Stage, Size::M);
+        sizes.insert(Kind::Mission, Size::M);
         sizes.insert(Kind::Sound, Size { w: 1, h: 2 });
-        let kinds = vec![Kind::Wifi, Kind::Focus, Kind::Stage, Kind::Sound];
+        let kinds = vec![Kind::Wifi, Kind::Focus, Kind::Mission, Kind::Sound];
         let text = to_text_sized(&kinds, &sizes);
-        assert_eq!(text, "wifi,focus:2x2,stage:2x1,sound:1x2");
+        assert_eq!(text, "wifi,focus:2x2,mission:2x1,sound:1x2");
         let (k2, s2) = from_text_sized(&text);
         assert_eq!(k2, kinds);
         assert_eq!(s2.get(&Kind::Focus), Some(&Size::L));

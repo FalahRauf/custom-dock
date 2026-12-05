@@ -257,7 +257,8 @@ impl HotAction {
         [HotAction::None, HotAction::Mission, HotAction::Launchpad, HotAction::Desktop, HotAction::Stage, HotAction::Notifications, HotAction::Lock];
 
     pub fn parse(s: &str) -> Option<HotAction> {
-        Self::ALL.into_iter().find(|a| a.key() == s.trim().to_ascii_lowercase())
+        // Pojok yang dulu diisi Scene (sudah dihapus) jadi kosong.
+        Self::ALL.into_iter().find(|a| a.key() == s.trim().to_ascii_lowercase()).map(|a| if a == HotAction::Stage { HotAction::None } else { a })
     }
     pub fn key(self) -> &'static str {
         match self {
@@ -272,7 +273,9 @@ impl HotAction {
     }
     pub fn next(self) -> HotAction {
         let i = Self::ALL.iter().position(|a| *a == self).unwrap_or(0);
-        Self::ALL[(i + 1) % Self::ALL.len()]
+        let n = Self::ALL[(i + 1) % Self::ALL.len()];
+        // Scene sudah dihapus: lewati saat memutar pilihan pojok layar.
+        if n == HotAction::Stage { n.next() } else { n }
     }
 }
 
@@ -369,6 +372,8 @@ pub struct Settings {
     pub stage_titles: bool,
     pub hide_desktop_icons: bool,
     pub dock_plates: bool,
+    /// Gembungan kaca (gaya liquid glass) saat taskbar di-hover.
+    pub dock_bubble: bool,
     pub above_fullscreen: bool,
     pub clipboard_history: bool,
     pub icon_style: IconStyle,
@@ -474,6 +479,7 @@ impl Default for Settings {
             stage_titles: true,
             hide_desktop_icons: true,
             dock_plates: true,
+            dock_bubble: true,
             above_fullscreen: false,
             clipboard_history: true,
             icon_style: IconStyle::Default,
@@ -580,11 +586,8 @@ impl Settings {
                         s.switcher = b;
                     }
                 }
-                "stage" => {
-                    if let Some(b) = parse_bool(v) {
-                        s.stage = b;
-                    }
-                }
+                // Scene sudah dihapus: nilai lama diabaikan supaya tidak pernah aktif lagi.
+                "stage" => {}
                 "stage_right" => {
                     if let Some(b) = parse_bool(v) {
                         s.stage_right = b;
@@ -651,6 +654,11 @@ impl Settings {
                 "over_fullscreen" | "above_fullscreen" => {
                     if let Some(b) = parse_bool(v) {
                         s.above_fullscreen = b;
+                    }
+                }
+                "dock_bubble" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.dock_bubble = b;
                     }
                 }
                 "dock_plates" => {
@@ -917,7 +925,8 @@ impl Settings {
             self.volume_hud,
             self.rail_corner,
             self.widget_arrange
-        )
+        ) + &format!("dock_bubble={}
+", self.dock_bubble)
     }
 }
 

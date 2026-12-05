@@ -55,7 +55,6 @@ const CTRL: u32 = 11;
 const SEARCH: u32 = 12;
 const WIFI: u32 = 13;
 const BATT: u32 = 14;
-const STAGEI: u32 = 15;
 const NATIVE0: u32 = 50;
 const TRAY0: u32 = 200;
 const TRAY_BTN: u32 = 199;
@@ -993,9 +992,6 @@ impl Bar {
         if !corner_on() {
             right.push(LItem { id: SEARCH, width: icon_w });
         }
-        if prefs::get().stage {
-            right.push(LItem { id: STAGEI, width: icon_w });
-        }
         if self.wifi.is_some() {
             right.push(LItem { id: WIFI, width: icon_w });
         }
@@ -1396,7 +1392,6 @@ impl Bar {
                 STATUS => self.draw_status(p.x),
                 CTRL => self.draw_glyph("\u{E9E9}", cx, 13.0, 0.95),
                 SEARCH => self.draw_glyph("\u{E721}", cx, 13.0, 0.95),
-                STAGEI => self.draw_glyph("\u{E8A0}", cx, 13.0, 0.95),
                 WIFI => self.draw_wifi(cx),
                 BATT => {
                     if !self.shadow {
@@ -1719,7 +1714,6 @@ impl Bar {
                     Item::action(805, &prefs::tr("Lebih Terang"), nacre_platform::brightness::latest().is_some()),
                     Item::action(806, &prefs::tr("Lebih Redup"), nacre_platform::brightness::latest().is_some()),
                     Item::separator(),
-                    a(807, &format!("{}{}", if prefs::get().stage { "\u{2713} " } else { "" }, prefs::tr("Scene"))),
                     a(808, &prefs::tr("Overview")).with_accel("Ctrl+↑"),
                     a(809, &prefs::tr("Apps")).with_accel("Ctrl+Shift+Space"),
                     Item::separator(),
@@ -1832,7 +1826,6 @@ impl Bar {
                     None => crate::controlcenter::toggle(self.h),
                 }
             }
-            STAGEI => prefs::update(|st| st.stage = !st.stage),
             SEARCH => crate::spotlight::toggle(),
             WIFI => {
                 if let Some((x, _)) = self.rect_of(WIFI) {
@@ -1889,7 +1882,6 @@ impl Bar {
                     services::set_brightness((v as f32 / 100.0 + if cmd == 805 { 0.1 } else { -0.1 }).clamp(0.0, 1.0));
                 }
             }
-            807 => prefs::update(|st| st.stage = !st.stage),
             808 => crate::mission::toggle(),
             809 => crate::launchpad::toggle(),
             810 => crate::settings_win::open(&self.comp),

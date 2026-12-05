@@ -25,7 +25,7 @@ fn client(accept: Option<&str>) -> Option<HttpClient> {
     let client = HttpClient::new().ok()?;
     if let Ok(h) = client.DefaultRequestHeaders() {
         if let Ok(ua) = h.UserAgent() {
-            let _ = ua.TryParseAdd(&HSTRING::from(concat!("CustomDock/", env!("CARGO_PKG_VERSION"))));
+            let _ = ua.TryParseAdd(&HSTRING::from(concat!("CustomDock/", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"))));
         }
         if let (Some(a), Ok(acc)) = (accept, h.Accept()) {
             let _ = acc.TryParseAdd(&HSTRING::from(a));

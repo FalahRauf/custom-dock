@@ -131,11 +131,8 @@ enum Action {
     VolumeHud,
     BarStyle(u8),
     HotCycle(usize),
-    StageOn,
     SwitcherOn,
-    StageFlag(u8),
-    StageRight(bool),
-    StageIcons(u8),
+    DockBubble,
     HideIcons,
     DockPlates,
     IconPack,
@@ -908,6 +905,7 @@ impl Win {
                         RowDef::Toggle(prefs::tr("Animasi jendela (minimize, tutup, buka)"), s.anim, Action::Anim),
                         RowDef::Toggle(prefs::tr("Bayangan halus di bawah jendela aktif"), s.win_shadow, Action::WinShadow),
                         RowDef::Toggle(prefs::tr("Pop-up volume & kecerahan CustomDock"), s.volume_hud, Action::VolumeHud),
+                        RowDef::Toggle(prefs::tr("Ganti Alt+Tab dengan pengalih CustomDock"), s.switcher, Action::SwitcherOn),
                     ],
                 ),
                 (
@@ -915,9 +913,9 @@ impl Win {
                     {
                         use crate::updater::Phase;
                         let ver: &'static str = match s.lang {
-                            Lang::Id => concat!("Versi ", env!("CARGO_PKG_VERSION"), " \u{00B7} Early Access"),
-                            Lang::En => concat!("Version ", env!("CARGO_PKG_VERSION"), " \u{00B7} Early Access"),
-                            Lang::Es => concat!("Versión ", env!("CARGO_PKG_VERSION"), " \u{00B7} Acceso anticipado"),
+                            Lang::Id => concat!("Versi ", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"), " \u{00B7} Early Access"),
+                            Lang::En => concat!("Version ", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"), " \u{00B7} Early Access"),
+                            Lang::Es => concat!("Versión ", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"), " \u{00B7} Acceso anticipado"),
                         };
                         let button = match crate::updater::phase() {
                             Phase::Idle => prefs::tr("Periksa pembaruan").to_string(),
@@ -940,10 +938,11 @@ impl Win {
                 (
                     None,
                     vec![
-                        RowDef::Toggle(prefs::tr("Aktifkan Deck"), s.dock_enabled, Action::DockOn),
+                        RowDef::Toggle(prefs::tr("Aktifkan Taskbar"), s.dock_enabled, Action::DockOn),
                         RowDef::Seg(prefs::tr("Perilaku"), behaviors(true), beh_idx(s.dock)),
                         RowDef::Seg(prefs::tr("Efek minimize"), vec![(prefs::tr("Funnel"), Action::MinEffect(0)), (prefs::tr("Skala"), Action::MinEffect(1))], s.min_effect as usize),
                         RowDef::Toggle(prefs::tr("Ikon seragam (squircle)"), s.dock_plates, Action::DockPlates),
+                        RowDef::Toggle(prefs::tr("Gelembung kaca saat hover"), s.dock_bubble, Action::DockBubble),
                         RowDef::Toggle(prefs::tr("Tumpukan Unduhan"), s.downloads_stack, Action::DownloadsStack),
                         RowDef::Toggle(prefs::tr("App terakhir dipakai"), s.recent_apps, Action::RecentApps),
                     ],
@@ -1134,14 +1133,14 @@ impl Win {
                     RowDef::Seg(prefs::tr("Material Visor"), mat_opts(false), mat_idx(s.notch_material)),
                     RowDef::Slider(prefs::tr("Tingkat blur"), s.blur, 0),
                     RowDef::Slider(prefs::tr("Transparansi"), s.transparency, 1),
-                    RowDef::Toggle(prefs::tr("Refraksi tepi kaca (Deck)"), s.refraction, Action::Refraction),
+                    RowDef::Toggle(prefs::tr("Refraksi tepi kaca (Taskbar)"), s.refraction, Action::Refraction),
                 ];
                 {
                     let c = sys::conditions();
                     if !c.transparency {
-                        glass_rows.insert(0, RowDef::Pick(prefs::tr("Efek transparansi Windows mati, Deck tampil solid"), prefs::tr("Nyalakan").to_string(), Action::WinColors));
+                        glass_rows.insert(0, RowDef::Pick(prefs::tr("Efek transparansi Windows mati, Taskbar tampil solid"), prefs::tr("Nyalakan").to_string(), Action::WinColors));
                     } else if c.battery_saver {
-                        glass_rows.insert(0, RowDef::Pick(prefs::tr("Penghemat baterai aktif, Deck tampil solid"), prefs::tr("Buka").to_string(), Action::WinPower));
+                        glass_rows.insert(0, RowDef::Pick(prefs::tr("Penghemat baterai aktif, Taskbar tampil solid"), prefs::tr("Buka").to_string(), Action::WinPower));
                     }
                 }
                 vec![
@@ -1156,7 +1155,7 @@ impl Win {
                     (
                         None,
                         vec![RowDef::Seg(
-                            prefs::tr("Skala Deck, Visor, Rail & Quick Panel"),
+                            prefs::tr("Skala Taskbar, Visor, Rail & Quick Panel"),
                             vec![("100%", Action::UiScale(100)), ("125%", Action::UiScale(125)), ("150%", Action::UiScale(150))],
                             scale_idx,
                         )],
@@ -1213,33 +1212,6 @@ impl Win {
                     }),
                 ]
             }
-            5 => vec![
-                (
-                    None,
-                    vec![
-                        RowDef::Toggle(prefs::tr("Aktifkan Scene"), s.stage, Action::StageOn),
-                        RowDef::Toggle(prefs::tr("Ganti Alt+Tab dengan pengalih CustomDock"), s.switcher, Action::SwitcherOn),
-                        RowDef::Toggle(prefs::tr("Klik wallpaper menyimpan semua jendela"), s.stage_desktop_click, Action::StageFlag(1)),
-                        RowDef::Toggle(prefs::tr("Judul jendela saat hover"), s.stage_titles, Action::StageFlag(3)),
-                        RowDef::Toggle(prefs::tr("Jeda media app di latar"), s.stage_media, Action::StageFlag(2)),
-                    ],
-                ),
-                (
-                    Some(prefs::tr("Daftar jendela")),
-                    vec![
-                        RowDef::Seg(prefs::tr("Posisi daftar jendela"), vec![(prefs::tr("Kiri"), Action::StageRight(false)), (prefs::tr("Kanan"), Action::StageRight(true))], if s.stage_right { 1 } else { 0 }),
-                        RowDef::Seg(
-                            prefs::tr("Ikon desktop"),
-                            vec![(prefs::tr("Sembunyi"), Action::StageIcons(0)), (prefs::tr("Otomatis"), Action::StageIcons(1)), (prefs::tr("Tampil"), Action::StageIcons(2))],
-                            s.stage_icons as usize,
-                        ),
-                        RowDef::Slider(prefs::tr("Ukuran kartu"), s.stage_size, 8),
-                        RowDef::Slider(prefs::tr("Jarak antar kartu"), s.stage_gap, 9),
-                        RowDef::Slider(prefs::tr("Jumlah kartu"), s.stage_count, 10),
-                        RowDef::Slider(prefs::tr("Kecepatan animasi"), s.stage_speed, 11),
-                    ],
-                ),
-            ],
             6 => {
                 let names = ["Kiri atas", "Kanan atas", "Kiri bawah", "Kanan bawah"];
                 vec![(None, names.iter().enumerate().map(|(i, nm)| RowDef::Pick(prefs::tr(nm), prefs::tr(hot_label(s.hot[i])).to_string(), Action::HotCycle(i))).collect())]
@@ -1295,13 +1267,12 @@ impl Win {
         self.text(c, &user, px0 + av + 10.0 * d, py0 + 2.0 * d, 13.5, 600, look.fg, 0.95, 0);
         self.text(c, prefs::tr("Akun Windows"), px0 + av + 10.0 * d, py0 + 20.0 * d, 11.0, 400, look.fg, 0.6, 0);
 
-        let pages: [(&'static str, &'static str, [u8; 3], u8); 9] = [
+        let pages: [(&'static str, &'static str, [u8; 3], u8); 8] = [
             (prefs::tr("Umum"), "\u{E713}", [142, 142, 147], 0),
-            (prefs::tr("Deck"), "\u{E7C4}", [10, 132, 255], 1),
+            (prefs::tr("Taskbar"), "\u{E7C4}", [10, 132, 255], 1),
             (prefs::tr("Visor"), "\u{E7F4}", [58, 58, 60], 2),
             (prefs::tr("Rail"), "\u{E700}", [90, 200, 250], 3),
             (prefs::tr("Tampilan"), "\u{E790}", [88, 86, 214], 4),
-            (prefs::tr("Scene"), "\u{E8A0}", [48, 209, 88], 5),
             (prefs::tr("Screen Corners"), "\u{E73F}", [175, 82, 222], 6),
             (prefs::tr("Quick Search"), "\u{E721}", [255, 149, 10], 7),
             (prefs::tr("Widget"), "\u{E737}", [0, 122, 255], 8),
@@ -1510,10 +1481,6 @@ impl Win {
                 4 => s.dock_size = v,
                 5 => s.dock_gap = v,
                 6 => s.dock_zoom = v,
-                8 => s.stage_size = v,
-                9 => s.stage_gap = v,
-                10 => s.stage_count = v,
-                11 => s.stage_speed = v,
                 30 => s.rail_blur = v,
                 31 => s.rail_transparency = v,
                 12 => s.notch_scale = v,
@@ -1894,15 +1861,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 Some(Action::HoverOpen) => prefs::update(|s| s.notch_hover_open = !s.notch_hover_open),
                 Some(Action::MenuBarOn) => prefs::update(|s| s.menubar = !s.menubar),
                 Some(Action::HotCycle(i)) => prefs::update(|s| s.hot[i] = s.hot[i].next()),
-                Some(Action::StageOn) => prefs::update(|s| s.stage = !s.stage),
                 Some(Action::SwitcherOn) => prefs::update(|s| s.switcher = !s.switcher),
-                Some(Action::StageFlag(k)) => prefs::update(|s| match k {
-                    1 => s.stage_desktop_click = !s.stage_desktop_click,
-                    2 => s.stage_media = !s.stage_media,
-                    _ => s.stage_titles = !s.stage_titles,
-                }),
-                Some(Action::StageRight(r)) => prefs::update(|s| s.stage_right = r),
-                Some(Action::StageIcons(m)) => prefs::update(|s| s.stage_icons = m),
+                Some(Action::DockBubble) => prefs::update(|s| s.dock_bubble = !s.dock_bubble),
                 Some(Action::MacKeys) => prefs::update(|s| s.mac_shortcuts = !s.mac_shortcuts),
                 Some(Action::Accent(ACCENT_KEEP)) => {}
                 Some(Action::Accent(i)) => prefs::update(|s| {

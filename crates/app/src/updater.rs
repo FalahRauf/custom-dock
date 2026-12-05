@@ -15,7 +15,8 @@ pub enum Phase {
 static STATE: Mutex<Phase> = Mutex::new(Phase::Idle);
 static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
+/// Versi rilis dua angka (mayor.minor), mis. "1.4". Patch di Cargo.toml selalu 0.
+pub const CURRENT: &str = concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"));
 
 pub fn phase() -> Phase {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).clone()
