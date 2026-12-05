@@ -66,6 +66,8 @@ const TIMER_RECHECK: usize = 113;
 const TIMER_RECHECK2: usize = 114;
 /// Penjaga: kalau WM_MOUSELEAVE terlewat, ikon bisa tetap membesar. Cek posisi kursor berkala.
 const TIMER_HOVERWATCH: usize = 115;
+/// Setelah kursor keluar dan gembungan selesai mengempis, kaca kembali ke mode diam yang ringan.
+const TIMER_IDLEGLASS: usize = 116;
 /// Tinggi dock dari dasar layar (px), dipakai pop-up volume/kecerahan supaya muncul tepat di atas dock.
 pub static DOCK_RISE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 const TRASH_POLL_MS: u32 = 4000;
@@ -813,6 +815,9 @@ impl Dock {
         // Kalau dibangun ulang saat kursor masih di atas dock (mis. ada jendela dibuka/ditutup),
         // pertahankan zoom & posisi kursor supaya tidak macet setengah jalan.
         let hovering = self.tracking && self.cursor.is_some();
+        if hovering {
+            let _ = self.panel.set_live(true);
+        }
         self.k_on = hovering;
         let _ = self.props.InsertScalar(&HSTRING::from("k"), if hovering { 1.0 } else { 0.0 });
         if hovering {
@@ -1239,6 +1244,7 @@ impl Dock {
             self.apply(None, true);
         }
         timer(self.hwnd, TIMER_REGION, 450);
+        timer(self.hwnd, TIMER_IDLEGLASS, 800);
         self.start_grace();
         self.update_visibility();
     }
@@ -1834,6 +1840,12 @@ impl Dock {
                 self.revealing = false;
                 self.update_visibility();
             }
+            TIMER_IDLEGLASS => {
+                kill(self.hwnd, TIMER_IDLEGLASS);
+                if !self.tracking && self.dragging.is_none() {
+                    let _ = self.panel.set_live(false);
+                }
+            }
             TIMER_REGION => {
                 if !self.tracking {
                     self.set_region(false);
@@ -1906,6 +1918,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     };
                     if TrackMouseEvent(&mut t).is_ok() {
                         d.tracking = true;
+                        kill(hwnd, TIMER_IDLEGLASS);
+                        let _ = d.panel.set_live(true);
                         timer(hwnd, TIMER_HOVERWATCH, 250);
                         d.update_visibility();
                     }

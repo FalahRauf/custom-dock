@@ -47,6 +47,8 @@ pub struct Body {
     aurora: ContainerVisual,
     waves: Vec<(ContainerVisual, SpriteVisual, CompositionColorGradientStop, CompositionColorGradientStop)>,
     wave_key: (i32, i32),
+    /// Lebar notch terakhir (untuk jarak hanyut gelombang aurora).
+    wave_w: f32,
     aurora_on: bool,
 }
 
@@ -134,6 +136,7 @@ impl Body {
             aurora,
             waves,
             wave_key: (0, 0),
+            wave_w: 0.0,
             aurora_on: false,
         };
         body.paint_ears(tier);
@@ -254,14 +257,30 @@ impl Body {
             return;
         }
         self.wave_key = key;
+        self.wave_w = w;
         for (i, (holder, sprite, _, _)) in self.waves.iter().enumerate() {
-            let (fx, _, ms) = WAVES[i];
+            let (fx, _, _) = WAVES[i];
             let (bw, bh) = (w * 0.8, (h * 0.8).max(22.0));
             let _ = holder.SetOffset(Vector3 { X: x0 + w * fx - bw / 2.0, Y: h - bh * 0.5, Z: 0.0 });
             let _ = holder.SetSize(Vector2 { X: bw, Y: bh });
             let _ = holder.SetCenterPoint(Vector3 { X: bw / 2.0, Y: bh / 2.0, Z: 0.0 });
             let _ = sprite.SetSize(Vector2 { X: bw, Y: bh });
-            let drift = w * 0.16;
+        }
+        self.drift_waves();
+    }
+
+    /// Gelombang aurora hanyut bolak-balik tanpa henti, jadi hanya dijalankan saat aurora menyala:
+    /// animasi tanpa akhir membuat compositor menggambar ulang tiap frame walau tak terlihat.
+    fn drift_waves(&self) {
+        for (i, (_, sprite, _, _)) in self.waves.iter().enumerate() {
+            let Ok(o) = sprite.cast::<CompositionObject>() else { continue };
+            if !self.aurora_on {
+                let _ = o.StopAnimation(&windows_core::HSTRING::from("Offset.X"));
+                let _ = sprite.SetOffset(Vector3 { X: 0.0, Y: 0.0, Z: 0.0 });
+                continue;
+            }
+            let (_, _, ms) = WAVES[i];
+            let drift = self.wave_w * 0.16;
             let go = || -> windows_core::Result<()> {
                 let a = self.comp.CreateScalarKeyFrameAnimation()?;
                 let ease = crate::motion::ease(&self.comp)?;
@@ -271,7 +290,7 @@ impl Body {
                 a.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
                 a.SetDuration(windows::Foundation::TimeSpan { Duration: ms as i64 * 10_000 })?;
                 a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
-                sprite.cast::<CompositionObject>()?.StartAnimation(&windows_core::HSTRING::from("Offset.X"), &a)
+                o.StartAnimation(&windows_core::HSTRING::from("Offset.X"), &a)
             };
             let _ = go();
         }
@@ -289,6 +308,7 @@ impl Body {
         }
         if on != self.aurora_on {
             self.aurora_on = on;
+            self.drift_waves();
             let _ = crate::motion::scalar(&self.comp, &self.aurora, "Opacity", if on { 0.0 } else { 1.0 }, if on { 1.0 } else { 0.0 }, if on { 600 } else { 450 });
             let _ = self.aurora.SetOpacity(if on { 1.0 } else { 0.0 });
         }

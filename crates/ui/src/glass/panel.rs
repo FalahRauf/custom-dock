@@ -2,7 +2,7 @@ use super::effect_graph::{backdrop_blur_brush, union_backdrop_brush, union_fill_
 use std::cell::{Cell, RefCell};
 use windows::UI::Color;
 use windows::UI::Composition::{
-    CompositionBrush, CompositionClip, CompositionColorBrush, CompositionPathGeometry, CompositionLinearGradientBrush, CompositionMaskBrush, CompositionObject,
+    CompositionBrush, CompositionClip, CompositionColorBrush, CompositionPathGeometry, CompositionLinearGradientBrush, CompositionMappingMode, CompositionMaskBrush, CompositionObject,
     CompositionRoundedRectangleGeometry, CompositionSpriteShape, CompositionStretch, CompositionSurfaceBrush, CompositionVisualSurface, ContainerVisual, Compositor,
     ExpressionAnimation, ShapeVisual, SpriteVisual,
 };
@@ -25,6 +25,8 @@ const LENS_FADE: f32 = 0.34;
 /// Mode gembungan: jarak dari tepi bentuk gabungan tempat kaca mulai buram, dan lebar kilau tepi (pecahan tinggi kartu).
 const LENS_SHIFT: f32 = 0.2;
 const SPEC_SHIFT: f32 = 0.09;
+/// Tebal garis tepi kaca diam (meniru pita garis tepi gembungan).
+const IDLE_RIM_T: f32 = 1.4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier {
@@ -95,6 +97,17 @@ pub struct GlassPanel {
     clip_geo: CompositionRoundedRectangleGeometry,
     rim_geo: CompositionRoundedRectangleGeometry,
     bump: RefCell<Option<Bump>>,
+    /// Mode gembungan aktif (saat hover). Saat diam dipakai kaca sederhana yang ringan untuk DWM.
+    live: Cell<bool>,
+}
+
+/// Kuas yang sudah dibuat untuk satu mode (gembungan / diam), dipakai ulang selama parameternya sama.
+struct Painted {
+    key: String,
+    glass: Option<CompositionBrush>,
+    tint: Option<CompositionBrush>,
+    lens: Option<CompositionBrush>,
+    spec: Option<CompositionBrush>,
 }
 
 /// Gembungan kaca cair di atas kartu (gaya Lucent): kaca ikut naik di bawah ikon yang di-hover.
@@ -124,6 +137,15 @@ struct Bump {
     m_fade: CompositionSurfaceBrush,
     rim_sprite: SpriteVisual,
     card: Cell<(f32, f32, f32, f32, f32)>,
+    /// Kaca diam (tanpa topeng/efek berat): potongan kartu, garis tepi, dan gradasi yang meniru tampilan gembungan.
+    idle_vis: ShapeVisual,
+    idle_clip: CompositionClip,
+    idle_clip_geo: CompositionRoundedRectangleGeometry,
+    idle_rim_geo: CompositionRoundedRectangleGeometry,
+    idle_fade: CompositionLinearGradientBrush,
+    idle_spec: CompositionLinearGradientBrush,
+    live_cache: RefCell<Option<Painted>>,
+    idle_cache: RefCell<Option<Painted>>,
     /// (tinggi naik maksimum, sigma lonceng, kedalaman bagian bawah di dalam kartu)
     shape: Cell<(f32, f32, f32)>,
 }
@@ -155,6 +177,17 @@ impl Bump {
         for (shape, _, dy, _, _) in &self.bells {
             shape.SetOffset(Vector2 { X: x + w / 2.0, Y: y + dy })?;
         }
+        self.idle_clip_geo.SetOffset(Vector2 { X: x, Y: y })?;
+        self.idle_clip_geo.SetSize(Vector2 { X: w, Y: h })?;
+        self.idle_clip_geo.SetCornerRadius(Vector2 { X: r, Y: r })?;
+        let t = IDLE_RIM_T / 2.0;
+        self.idle_rim_geo.SetOffset(Vector2 { X: x + t, Y: y + t })?;
+        self.idle_rim_geo.SetSize(Vector2 { X: (w - 2.0 * t).max(0.0), Y: (h - 2.0 * t).max(0.0) })?;
+        self.idle_rim_geo.SetCornerRadius(Vector2 { X: (r - t).max(0.0), Y: (r - t).max(0.0) })?;
+        for g in [&self.idle_fade, &self.idle_spec] {
+            g.SetStartPoint(Vector2 { X: 0.0, Y: y })?;
+            g.SetEndPoint(Vector2 { X: 0.0, Y: y + h })?;
+        }
         let (tg, th) = (h * LENS_SHIFT, h * SPEC_SHIFT);
         for (b, d) in self.shifted.iter().zip([tg, -tg, th, -th]) {
             b.SetOffset(Vector2 { X: 0.0, Y: d })?;
@@ -181,6 +214,7 @@ impl Bump {
             v.SetSize(size)?;
         }
         self.rim_sprite.SetSize(size)?;
+        self.idle_vis.SetSize(size)?;
         Ok(())
     }
 }
@@ -278,6 +312,7 @@ impl GlassPanel {
             clip_geo,
             rim_geo,
             bump: RefCell::new(None),
+            live: Cell::new(false),
         };
         panel.paint_rim(p.size.0, p.size.1)?;
         panel.set_tier(Tier::Full)?;
@@ -400,6 +435,9 @@ impl GlassPanel {
         let p = self.p.get();
         let h = self.lens_h.get();
         if let Some(b) = self.bump.borrow().as_ref() {
+            if !self.live.get() {
+                return self.paint_idle(b, p, h);
+            }
             return self.paint_union(b, p, h);
         }
         if !p.liquify || self.tier.get() == Tier::Solid || h < 8.0 {
@@ -449,46 +487,142 @@ impl GlassPanel {
     /// jadi gembungan terlihat seperti bagian dock yang naik, bukan gelembung tempelan.
     fn paint_union(&self, b: &Bump, p: GlassParams, h: f32) -> Result<()> {
         let h = h.max(8.0);
+        let key = self.paint_key(p, h);
+        if let Some(c) = b.live_cache.borrow().as_ref().filter(|c| c.key == key) {
+            return self.apply_painted(c);
+        }
         let cb = |s: &CompositionSurfaceBrush| -> Result<CompositionBrush> { s.cast() };
         let m = cb(&b.m_solid)?;
         let rgba = |c: Color| [c.R as f32 / 255.0, c.G as f32 / 255.0, c.B as f32 / 255.0, c.A as f32 / 255.0];
+        let ok = |r: Result<windows::UI::Composition::CompositionEffectBrush>| r.ok().and_then(|e| e.cast::<CompositionBrush>().ok());
         // Semua lapisan memakai bentuk gabungan yang sama (dihaluskan di dalam efek), jadi tepinya selalu pas.
-        if let Some(t) = union_fill_brush(&self.comp, rgba(p.tint), &m).ok() {
-            self.tint.SetBrush(&t)?;
+        let tint = ok(union_fill_brush(&self.comp, rgba(p.tint), &m));
+        let spec = ok(union_spec_brush(&self.comp, if p.liquify { 0.27 } else { 0.24 }, h * 0.05, &m, &cb(&b.shifted[2])?, &cb(&b.shifted[3])?));
+        let (sigma, sat) = match self.tier.get() {
+            Tier::Light => (p.blur_sigma * 0.4, p.saturation * 0.8),
+            _ => (p.blur_sigma, p.saturation),
+        };
+        let (glass, lens) = if self.tier.get() == Tier::Solid {
+            (ok(union_fill_brush(&self.comp, rgba(p.solid), &m)), None)
+        } else if !p.liquify {
+            (ok(union_backdrop_brush(&self.comp, sigma, sat, &m)), None)
+        } else {
+            (
+                ok(union_glass_brush(&self.comp, sigma, sat, h * 0.06, &m, &cb(&b.shifted[0])?, &cb(&b.shifted[1])?)),
+                ok(union_backdrop_brush(&self.comp, 0.5, 1.0, &m)),
+            )
+        };
+        let c = Painted { key, glass, tint, lens, spec };
+        self.apply_painted(&c)?;
+        *b.live_cache.borrow_mut() = Some(c);
+        Ok(())
+    }
+
+    /// Kunci cache kuas: efek hanya dibuat ulang kalau parameter yang memengaruhinya berubah.
+    /// Membuat efek berarti menyusun shader baru, jadi tidak dilakukan setiap kursor masuk/keluar.
+    fn paint_key(&self, p: GlassParams, h: f32) -> String {
+        let c = |c: Color| u32::from_be_bytes([c.A, c.R, c.G, c.B]);
+        format!("{:?}|{}|{:.2}|{:.2}|{:x}|{:x}|{:.0}", self.tier.get(), p.liquify, p.blur_sigma, p.saturation, c(p.tint), c(p.solid), h)
+    }
+
+    fn apply_painted(&self, c: &Painted) -> Result<()> {
+        if let Some(g) = &c.glass {
+            self.glass.SetBrush(g)?;
         }
-        if let Some(spec) = union_spec_brush(&self.comp, if p.liquify { 0.27 } else { 0.24 }, h * 0.05, &m, &cb(&b.shifted[2])?, &cb(&b.shifted[3])?).ok() {
-            self.spec.SetBrush(&spec)?;
+        if let Some(t) = &c.tint {
+            self.tint.SetBrush(t)?;
         }
-        if self.tier.get() == Tier::Solid {
-            self.lens.SetOpacity(0.0)?;
-            if let Some(g) = union_fill_brush(&self.comp, rgba(p.solid), &m).ok() {
-                self.glass.SetBrush(&g)?;
+        if let Some(sp) = &c.spec {
+            self.spec.SetBrush(sp)?;
+        }
+        match &c.lens {
+            Some(l) => {
+                self.lens.SetBrush(l)?;
+                self.lens.SetOpacity(1.0)?;
             }
-            return Ok(());
+            None => self.lens.SetOpacity(0.0)?,
+        }
+        Ok(())
+    }
+
+    /// Kaca diam: hanya buram latar + gradasi yang dipotong bentuk kartu. Tanpa permukaan visual dan tanpa
+    /// rantai blur, jadi DWM tidak perlu menghitung ulang efek berat setiap kali layar di belakang dock berubah.
+    fn paint_idle(&self, b: &Bump, p: GlassParams, h: f32) -> Result<()> {
+        let key = self.paint_key(p, h);
+        if let Some(c) = b.idle_cache.borrow().as_ref().filter(|c| c.key == key) {
+            return self.apply_painted(c);
+        }
+        let a = |v: f32| Color { A: (v * 255.0).round().clamp(0.0, 255.0) as u8, R: 255, G: 255, B: 255 };
+        let sa = if p.liquify { 0.27 } else { 0.24 };
+        let st = b.idle_spec.ColorStops()?;
+        st.Clear()?;
+        for (o, v) in [(0.0, 1.0), (SPEC_SHIFT, 0.5), (SPEC_SHIFT * 2.0, 0.0), (1.0 - SPEC_SHIFT * 2.0, 0.0), (1.0 - SPEC_SHIFT, 0.5), (1.0, 1.0)] {
+            st.Append(&self.comp.CreateColorGradientStopWithOffsetAndColor(o, a(sa * v))?)?;
         }
         let (sigma, sat) = match self.tier.get() {
             Tier::Light => (p.blur_sigma * 0.4, p.saturation * 0.8),
             _ => (p.blur_sigma, p.saturation),
         };
-        if !p.liquify {
-            self.lens.SetOpacity(0.0)?;
-            if let Some(g) = union_backdrop_brush(&self.comp, sigma, sat, &m).ok() {
-                self.glass.SetBrush(&g)?;
+        let (glass, lens): (Option<CompositionBrush>, Option<CompositionBrush>) = if self.tier.get() == Tier::Solid {
+            (Some(self.comp.CreateColorBrushWithColor(p.solid)?.cast()?), None)
+        } else if !p.liquify {
+            (backdrop_blur_brush(&self.comp, sigma, sat).ok().and_then(|e| e.cast().ok()), None)
+        } else {
+            let ft = b.idle_fade.ColorStops()?;
+            ft.Clear()?;
+            let l = LENS_SHIFT;
+            for (o, v) in [(0.0, 0.0), (l * 0.5, 0.0), (l, 0.5), (l * 1.5, 1.0), (1.0 - l * 1.5, 1.0), (1.0 - l, 0.5), (1.0 - l * 0.5, 0.0), (1.0, 0.0)] {
+                ft.Append(&self.comp.CreateColorGradientStopWithOffsetAndColor(o, a(v))?)?;
             }
+            let glass = match backdrop_blur_brush(&self.comp, sigma, sat) {
+                Ok(blur) => {
+                    let mb = self.comp.CreateMaskBrush()?;
+                    mb.SetSource(&blur)?;
+                    mb.SetMask(&b.idle_fade)?;
+                    Some(mb.cast()?)
+                }
+                Err(_) => None,
+            };
+            (glass, backdrop_blur_brush(&self.comp, 0.5, 1.0).ok().and_then(|e| e.cast().ok()))
+        };
+        let c = Painted { key, glass, tint: Some(self.tint_brush.cast()?), lens, spec: Some(b.idle_spec.cast()?) };
+        self.apply_painted(&c)?;
+        *b.idle_cache.borrow_mut() = Some(c);
+        Ok(())
+    }
+
+    /// Nyalakan (hover) / matikan (diam) efek gembungan. Saat mati, permukaan topeng dilepas sehingga tidak dirender.
+    pub fn set_live(&self, on: bool) -> Result<()> {
+        if self.live.get() == on {
             return Ok(());
         }
-        if let Some(l) = union_backdrop_brush(&self.comp, 0.5, 1.0, &m).ok() {
-            self.lens.SetBrush(&l)?;
-            self.lens.SetOpacity(1.0)?;
+        {
+            let bump = self.bump.borrow();
+            let Some(b) = bump.as_ref() else { return Ok(()) };
+            self.live.set(on);
+            for v in [&self.glass, &self.tint, &self.lens, &self.spec] {
+                if on {
+                    v.SetClip(None::<&CompositionClip>)?;
+                } else {
+                    v.SetClip(&b.idle_clip)?;
+                }
+            }
+            b.rim_sprite.SetIsVisible(on)?;
+            b.idle_vis.SetIsVisible(!on)?;
         }
-        if let Some(g) = union_glass_brush(&self.comp, sigma, sat, h * 0.06, &m, &cb(&b.shifted[0])?, &cb(&b.shifted[1])?).ok() {
-            self.glass.SetBrush(&g)?;
-        }
-        Ok(())
+        // Cukup tukar kuas yang sudah tersimpan; tidak perlu membuat efek baru.
+        self.paint_lens()
     }
 
     fn apply_tier(&self, tier: Tier) -> Result<()> {
         let p = self.p.get();
+        if self.bump.borrow().is_some() {
+            // Mode gembungan: kuas kaca dibuat (dan disimpan) oleh paint_union / paint_idle.
+            self.tint.SetOpacity(if tier == Tier::Solid { 0.0 } else { 1.0 })?;
+            self.spec.SetOpacity(p.highlight * if tier == Tier::Solid { 0.5 } else { 1.0 })?;
+            self.tier.set(tier);
+            return self.paint_lens();
+        }
         let effect = match tier {
             Tier::Full => Some(backdrop_blur_brush(&self.comp, p.blur_sigma, p.saturation)),
             Tier::Light => Some(backdrop_blur_brush(&self.comp, p.blur_sigma * 0.4, p.saturation * 0.8)),
@@ -498,7 +632,7 @@ impl GlassPanel {
             Some(Ok(b)) => (b.cast()?, tier),
             _ => (self.comp.CreateColorBrushWithColor(p.solid)?.cast()?, Tier::Solid),
         };
-        if let Some(b) = self.bump.borrow().as_ref() {
+        if let Some(b) = self.bump.borrow().as_ref().filter(|_| self.live.get()) {
             self.glass.SetBrush(&self.masked(&brush, &b.m_solid)?)?;
         } else {
             self.glass.SetBrush(&brush)?;
@@ -793,6 +927,27 @@ impl GlassPanel {
         }
         roots[5].Children()?.InsertAtTop(&self.rim)?;
 
+        let idle_clip_geo = comp.CreateRoundedRectangleGeometry()?;
+        let ic = comp.CreateGeometricClip()?;
+        ic.SetGeometry(&idle_clip_geo)?;
+        let idle_clip: CompositionClip = ic.cast()?;
+        let idle_rim_geo = comp.CreateRoundedRectangleGeometry()?;
+        let idle_rim = comp.CreateSpriteShapeWithGeometry(&idle_rim_geo)?;
+        idle_rim.SetStrokeBrush(&comp.CreateColorBrushWithColor(white(140))?)?;
+        idle_rim.SetStrokeThickness(IDLE_RIM_T)?;
+        let idle_vis = comp.CreateShapeVisual()?;
+        idle_vis.SetSize(size)?;
+        idle_vis.Shapes()?.Append(&idle_rim)?;
+        if let Ok(parent) = rim_sprite.Parent() {
+            parent.Children()?.InsertAbove(&idle_vis, &rim_sprite)?;
+        }
+        let abs_grad = || -> Result<CompositionLinearGradientBrush> {
+            let g = comp.CreateLinearGradientBrush()?;
+            g.SetMappingMode(CompositionMappingMode::Absolute)?;
+            Ok(g)
+        };
+        let (idle_fade, idle_spec) = (abs_grad()?, abs_grad()?);
+
         for v in [&self.glass, &self.tint, &self.lens, &self.spec] {
             let o: CompositionObject = v.cast()?;
             for prop in ["Offset.X", "Size.X", "Offset", "Size"] {
@@ -830,9 +985,19 @@ impl GlassPanel {
             m_fade,
             rim_sprite,
             card: Cell::new((0.0, 0.0, 0.0, 0.0, self.p.get().radius)),
+            idle_vis,
+            idle_clip,
+            idle_clip_geo,
+            idle_rim_geo,
+            idle_fade,
+            idle_spec,
+            live_cache: RefCell::new(None),
+            idle_cache: RefCell::new(None),
             shape: Cell::new((0.0, 1.0, 1.0)),
         });
-        self.apply_tier(self.tier.get())
+        // Mulai dalam mode diam (ringan); dock menyalakan gembungan saat kursor masuk.
+        self.live.set(true);
+        self.set_live(false)
     }
 
     pub fn set_canvas(&self, w: f32, h: f32) -> Result<()> {
