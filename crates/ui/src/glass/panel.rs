@@ -1,4 +1,4 @@
-use super::effect_graph::{backdrop_blur_brush, union_backdrop_brush, union_fill_brush, union_glass_brush, union_rim_brush, union_spec_brush};
+use super::effect_graph::{backdrop_blur_brush, band_brush, goo_brush, shared_glass_brush, shared_spec_brush};
 use std::cell::{Cell, RefCell};
 use windows::UI::Color;
 use windows::UI::Composition::{
@@ -135,6 +135,9 @@ struct Bump {
     fade_brush: CompositionLinearGradientBrush,
     m_solid: CompositionSurfaceBrush,
     m_fade: CompositionSurfaceBrush,
+    /// Topeng halus bersama (bentuk gabungan yang sudah dihaluskan sekali).
+    ms: CompositionSurfaceBrush,
+    smooth_vis: Vec<SpriteVisual>,
     rim_sprite: SpriteVisual,
     card: Cell<(f32, f32, f32, f32, f32)>,
     /// Kaca diam (tanpa topeng/efek berat): potongan kartu, garis tepi, dan gradasi yang meniru tampilan gembungan.
@@ -215,6 +218,9 @@ impl Bump {
         }
         self.rim_sprite.SetSize(size)?;
         self.idle_vis.SetSize(size)?;
+        for v in &self.smooth_vis {
+            v.SetSize(size)?;
+        }
         Ok(())
     }
 }
@@ -492,24 +498,25 @@ impl GlassPanel {
             return self.apply_painted(c);
         }
         let cb = |s: &CompositionSurfaceBrush| -> Result<CompositionBrush> { s.cast() };
-        let m = cb(&b.m_solid)?;
-        let rgba = |c: Color| [c.R as f32 / 255.0, c.G as f32 / 255.0, c.B as f32 / 255.0, c.A as f32 / 255.0];
+        let ms = cb(&b.ms)?;
         let ok = |r: Result<windows::UI::Composition::CompositionEffectBrush>| r.ok().and_then(|e| e.cast::<CompositionBrush>().ok());
-        // Semua lapisan memakai bentuk gabungan yang sama (dihaluskan di dalam efek), jadi tepinya selalu pas.
-        let tint = ok(union_fill_brush(&self.comp, rgba(p.tint), &m));
-        let spec = ok(union_spec_brush(&self.comp, if p.liquify { 0.27 } else { 0.24 }, h * 0.05, &m, &cb(&b.shifted[2])?, &cb(&b.shifted[3])?));
+        // Semua lapisan memakai topeng halus bersama, jadi tepinya selalu pas dan blurnya tidak diulang.
+        let mask = |src: CompositionBrush| -> Option<CompositionBrush> { self.masked(&src, &b.ms).ok().and_then(|m| m.cast().ok()) };
+        let tint = mask(self.tint_brush.cast()?);
+        let spec = ok(shared_spec_brush(&self.comp, if p.liquify { 0.27 } else { 0.24 }, h * 0.05, &ms, &cb(&b.shifted[2])?, &cb(&b.shifted[3])?));
         let (sigma, sat) = match self.tier.get() {
             Tier::Light => (p.blur_sigma * 0.4, p.saturation * 0.8),
             _ => (p.blur_sigma, p.saturation),
         };
         let (glass, lens) = if self.tier.get() == Tier::Solid {
-            (ok(union_fill_brush(&self.comp, rgba(p.solid), &m)), None)
+            (mask(self.comp.CreateColorBrushWithColor(p.solid)?.cast()?), None)
         } else if !p.liquify {
-            (ok(union_backdrop_brush(&self.comp, sigma, sat, &m)), None)
+            (backdrop_blur_brush(&self.comp, sigma, sat).ok().and_then(|e| mask(e.cast().ok()?)), None)
         } else {
             (
-                ok(union_glass_brush(&self.comp, sigma, sat, h * 0.06, &m, &cb(&b.shifted[0])?, &cb(&b.shifted[1])?)),
-                ok(union_backdrop_brush(&self.comp, 0.5, 1.0, &m)),
+                ok(shared_glass_brush(&self.comp, sigma, sat, h * 0.06, &ms, &cb(&b.shifted[0])?, &cb(&b.shifted[1])?)),
+                // Lensa = latar apa adanya (tanpa blur), cukup dipotong topeng.
+                mask(self.comp.CreateBackdropBrush()?.cast()?),
             )
         };
         let c = Painted { key, glass, tint, lens, spec };
@@ -583,7 +590,7 @@ impl GlassPanel {
                 }
                 Err(_) => None,
             };
-            (glass, backdrop_blur_brush(&self.comp, 0.5, 1.0).ok().and_then(|e| e.cast().ok()))
+            (glass, Some(self.comp.CreateBackdropBrush()?.cast()?))
         };
         let c = Painted { key, glass, tint: Some(self.tint_brush.cast()?), lens, spec: Some(b.idle_spec.cast()?) };
         self.apply_painted(&c)?;
@@ -823,6 +830,7 @@ impl GlassPanel {
         let size = Vector2 { X: w, Y: h };
 
         let mut roots = Vec::new();
+        let mut smooth_vis: Vec<SpriteVisual> = Vec::new();
         let mut surfaces = Vec::new();
         let mut brushes: Vec<CompositionSurfaceBrush> = Vec::new();
         for _ in 0..6 {
@@ -905,18 +913,34 @@ impl GlassPanel {
             bump_vis[3].Shapes()?.Append(&shape)?;
             edge_geos.push(g);
         }
-        // Garis tepi kartu pindah ke permukaan sendiri, lalu digabung dengan garis gembungan lewat efek.
-        let cb = |i: usize| -> Result<CompositionBrush> { brushes[i].cast() };
-        let _ = cb;
-        let ring = |dx: f32, dy: f32| -> Result<CompositionBrush> {
-            let sb = comp.CreateSurfaceBrushWithSurface(&surfaces[0])?;
+        // Topeng halus bersama: bentuk gabungan dihaluskan SEKALI (blur + ambang) ke permukaan sendiri, lalu
+        // semua lapisan kaca memakainya sebagai topeng biasa. Tiap lapisan tidak perlu menghaluskan ulang.
+        let raw = |src: &CompositionVisualSurface| -> Result<CompositionSurfaceBrush> {
+            let sb = comp.CreateSurfaceBrushWithSurface(src)?;
             sb.SetStretch(CompositionStretch::None)?;
             sb.SetHorizontalAlignmentRatio(0.0)?;
             sb.SetVerticalAlignmentRatio(0.0)?;
-            sb.SetOffset(Vector2 { X: dx, Y: dy })?;
-            sb.cast()
+            Ok(sb)
         };
-        let rim_brush = union_rim_brush(comp, &ring(0.0, 0.0)?, 0.64, 0.55)?;
+        let mut smooth = Vec::new();
+        for t in [0.5f32, 0.64] {
+            let sprite = comp.CreateSpriteVisual()?;
+            sprite.SetSize(size)?;
+            sprite.SetBrush(&goo_brush(comp, &raw(&surfaces[0])?.cast()?, t)?)?;
+            let root = comp.CreateContainerVisual()?;
+            root.SetSize(size)?;
+            root.Children()?.InsertAtTop(&sprite)?;
+            let vs = comp.CreateVisualSurface()?;
+            vs.SetSourceVisual(&root)?;
+            vs.SetSourceSize(size)?;
+            smooth.push(vs.clone());
+            roots.push(root);
+            surfaces.push(vs);
+            smooth_vis.push(sprite);
+        }
+        let (s_out, s_in) = (smooth[0].clone(), smooth[1].clone());
+        // Garis tepi = pita antara bentuk halus dan bentuk halus yang sedikit lebih kecil (tanpa blur lagi).
+        let rim_brush = band_brush(comp, &raw(&s_out)?.cast()?, &raw(&s_in)?.cast()?, 0.55)?;
         let rim_sprite = comp.CreateSpriteVisual()?;
         rim_sprite.SetSize(size)?;
         rim_sprite.SetBrush(&rim_brush)?;
@@ -958,7 +982,7 @@ impl GlassPanel {
             v.SetSize(size)?;
         }
         let shift = || -> Result<CompositionSurfaceBrush> {
-            let sb = comp.CreateSurfaceBrushWithSurface(&surfaces[0])?;
+            let sb = comp.CreateSurfaceBrushWithSurface(&s_out)?;
             sb.SetStretch(CompositionStretch::None)?;
             sb.SetHorizontalAlignmentRatio(0.0)?;
             sb.SetVerticalAlignmentRatio(0.0)?;
@@ -967,6 +991,7 @@ impl GlassPanel {
         let shifted = [shift()?, shift()?, shift()?, shift()?];
         let m_solid = brushes[0].clone();
         let m_fade = brushes[1].clone();
+        let ms = raw(&s_out)?;
         self.tint.SetBrush(&self.masked(&self.tint_brush.cast()?, &m_solid)?)?;
         *self.bump.borrow_mut() = Some(Bump {
             surfaces,
@@ -983,6 +1008,8 @@ impl GlassPanel {
             fade_brush,
             m_solid,
             m_fade,
+            ms,
+            smooth_vis,
             rim_sprite,
             card: Cell::new((0.0, 0.0, 0.0, 0.0, self.p.get().radius)),
             idle_vis,
