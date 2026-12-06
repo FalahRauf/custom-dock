@@ -26,7 +26,9 @@ const LENS_FADE: f32 = 0.34;
 const LENS_SHIFT: f32 = 0.2;
 const SPEC_SHIFT: f32 = 0.09;
 /// Tebal garis tepi kaca diam (meniru pita garis tepi gembungan).
-const IDLE_RIM_T: f32 = 1.4;
+const IDLE_RIM_T: f32 = 1.7;
+/// Ruang kosong di bawah kanvas pada permukaan topeng (lihat `Bump::set_canvas`).
+const MASK_PAD: f32 = 24.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier {
@@ -147,6 +149,14 @@ struct Bump {
     idle_rim_geo: CompositionRoundedRectangleGeometry,
     idle_fade: CompositionLinearGradientBrush,
     idle_spec: CompositionLinearGradientBrush,
+    /// Ujung kiri/kanan kaca diam. Di mode gembungan, inti kaca & kilau diburamkan ke segala arah, jadi di
+    /// ujung dock kaca jadi bening dan kilau melebar ke samping. Kaca diam meniru itu dengan gradasi
+    /// mendatar: blur latar x (pudar vertikal x pudar mendatar), dan kilau = pita vertikal + pita ujung x pudar vertikal.
+    idle_hfade: CompositionLinearGradientBrush,
+    idle_hspec: CompositionLinearGradientBrush,
+    idle_vmask: CompositionLinearGradientBrush,
+    idle_end: SpriteVisual,
+    spec_a: Cell<f32>,
     live_cache: RefCell<Option<Painted>>,
     idle_cache: RefCell<Option<Painted>>,
     /// (tinggi naik maksimum, sigma lonceng, kedalaman bagian bawah di dalam kartu)
@@ -187,15 +197,52 @@ impl Bump {
         self.idle_rim_geo.SetOffset(Vector2 { X: x + t, Y: y + t })?;
         self.idle_rim_geo.SetSize(Vector2 { X: (w - 2.0 * t).max(0.0), Y: (h - 2.0 * t).max(0.0) })?;
         self.idle_rim_geo.SetCornerRadius(Vector2 { X: (r - t).max(0.0), Y: (r - t).max(0.0) })?;
-        for g in [&self.idle_fade, &self.idle_spec] {
+        for g in [&self.idle_fade, &self.idle_spec, &self.idle_vmask] {
             g.SetStartPoint(Vector2 { X: 0.0, Y: y })?;
             g.SetEndPoint(Vector2 { X: 0.0, Y: y + h })?;
         }
+        for g in [&self.idle_hfade, &self.idle_hspec] {
+            g.SetStartPoint(Vector2 { X: x, Y: 0.0 })?;
+            g.SetEndPoint(Vector2 { X: x + w, Y: 0.0 })?;
+        }
+        self.paint_ends()?;
         let (tg, th) = (h * LENS_SHIFT, h * SPEC_SHIFT);
         for (b, d) in self.shifted.iter().zip([tg, -tg, th, -th]) {
             b.SetOffset(Vector2 { X: 0.0, Y: d })?;
         }
         self.restart()
+    }
+
+    /// Gradasi ujung kaca diam: profil tepi blur Gauss (sama dengan inti di mode gembungan).
+    fn paint_ends(&self) -> Result<()> {
+        let (_, _, w, h, _) = self.card.get();
+        if w < 4.0 || h < 4.0 {
+            return Ok(());
+        }
+        let comp = self.idle_fade.Compositor()?;
+        let a = |v: f32| Color { A: (v * 255.0).round().clamp(0.0, 255.0) as u8, R: 255, G: 255, B: 255 };
+        // Fungsi distribusi normal kumulatif di 0, .5, 1, 1.5, 2, 3 sigma.
+        const PHI: [(f32, f32); 6] = [(0.0, 0.5), (0.5, 0.691), (1.0, 0.841), (1.5, 0.933), (2.0, 0.977), (3.0, 0.999)];
+        let fill = |g: &CompositionLinearGradientBrush, sigma: f32, f: &dyn Fn(f32) -> f32| -> Result<()> {
+            let st = g.ColorStops()?;
+            st.Clear()?;
+            let half = 0.5;
+            let mut pts: Vec<(f32, f32)> = Vec::new();
+            for (k, phi) in PHI {
+                pts.push(((k * sigma / w).min(half), f(phi)));
+            }
+            for &(o, v) in pts.iter() {
+                st.Append(&comp.CreateColorGradientStopWithOffsetAndColor(o, a(v))?)?;
+            }
+            for &(o, v) in pts.iter().rev() {
+                st.Append(&comp.CreateColorGradientStopWithOffsetAndColor(1.0 - o, a(v))?)?;
+            }
+            Ok(())
+        };
+        let sa = self.spec_a.get();
+        fill(&self.idle_hfade, h * 0.06, &|phi| phi)?;
+        fill(&self.idle_hspec, h * 0.05, &|phi| sa * (1.0 - phi))?;
+        Ok(())
     }
 
     fn restart(&self) -> Result<()> {
@@ -207,19 +254,24 @@ impl Bump {
 
     fn set_canvas(&self, w: f32, h: f32) -> Result<()> {
         let size = Vector2 { X: w, Y: h };
+        // Permukaan topeng diberi ruang kosong di bawah jendela: kartu dock menempel di tepi bawah kanvas,
+        // dan tanpa ruang ini penghalus (blur + ambang) tidak "melihat" tepi bawah kartu, sehingga sudut
+        // bawah dan garis tepi bawah hilang saat hover (beda dengan tampilan diam).
+        let padded = Vector2 { X: w, Y: h + MASK_PAD };
         for s in &self.surfaces {
-            s.SetSourceSize(size)?;
+            s.SetSourceSize(padded)?;
         }
         for r in &self.roots {
-            r.SetSize(size)?;
+            r.SetSize(padded)?;
         }
         for v in &self.bump_vis {
             v.SetSize(size)?;
         }
         self.rim_sprite.SetSize(size)?;
         self.idle_vis.SetSize(size)?;
+        self.idle_end.SetSize(size)?;
         for v in &self.smooth_vis {
-            v.SetSize(size)?;
+            v.SetSize(padded)?;
         }
         Ok(())
     }
@@ -563,9 +615,14 @@ impl GlassPanel {
         let sa = if p.liquify { 0.27 } else { 0.24 };
         let st = b.idle_spec.ColorStops()?;
         st.Clear()?;
+        let vm = b.idle_vmask.ColorStops()?;
+        vm.Clear()?;
         for (o, v) in [(0.0, 1.0), (SPEC_SHIFT, 0.5), (SPEC_SHIFT * 2.0, 0.0), (1.0 - SPEC_SHIFT * 2.0, 0.0), (1.0 - SPEC_SHIFT, 0.5), (1.0, 1.0)] {
             st.Append(&self.comp.CreateColorGradientStopWithOffsetAndColor(o, a(sa * v))?)?;
+            vm.Append(&self.comp.CreateColorGradientStopWithOffsetAndColor(o, a(1.0 - v))?)?;
         }
+        b.spec_a.set(sa);
+        b.paint_ends()?;
         let (sigma, sat) = match self.tier.get() {
             Tier::Light => (p.blur_sigma * 0.4, p.saturation * 0.8),
             _ => (p.blur_sigma, p.saturation),
@@ -586,7 +643,10 @@ impl GlassPanel {
                     let mb = self.comp.CreateMaskBrush()?;
                     mb.SetSource(&blur)?;
                     mb.SetMask(&b.idle_fade)?;
-                    Some(mb.cast()?)
+                    let ends = self.comp.CreateMaskBrush()?;
+                    ends.SetSource(&mb)?;
+                    ends.SetMask(&b.idle_hfade)?;
+                    Some(ends.cast()?)
                 }
                 Err(_) => None,
             };
@@ -616,6 +676,7 @@ impl GlassPanel {
             }
             b.rim_sprite.SetIsVisible(on)?;
             b.idle_vis.SetIsVisible(!on)?;
+            b.idle_end.SetIsVisible(!on)?;
         }
         // Cukup tukar kuas yang sudah tersimpan; tidak perlu membuat efek baru.
         self.paint_lens()
@@ -732,6 +793,10 @@ impl GlassPanel {
             let t = IDLE_RIM_T / 2.0;
             list.push((b.idle_rim_geo.cast()?, "Offset.X", make(&format!("({x_expr}) + {t:.3}"))?));
             list.push((b.idle_rim_geo.cast()?, "Size.X", make(&format!("({w_expr}) - {:.3}", 2.0 * t))?));
+            for g in [&b.idle_hfade, &b.idle_hspec] {
+                list.push((g.cast()?, "StartPoint.X", x.clone()));
+                list.push((g.cast()?, "EndPoint.X", make(&format!("({x_expr}) + ({w_expr})"))?));
+            }
             *b.anims.borrow_mut() = list;
             b.restart()?;
         }
@@ -977,6 +1042,16 @@ impl GlassPanel {
             Ok(g)
         };
         let (idle_fade, idle_spec) = (abs_grad()?, abs_grad()?);
+        let (idle_hfade, idle_hspec, idle_vmask) = (abs_grad()?, abs_grad()?, abs_grad()?);
+        let idle_end = comp.CreateSpriteVisual()?;
+        idle_end.SetSize(size)?;
+        {
+            let mb = comp.CreateMaskBrush()?;
+            mb.SetSource(&idle_hspec)?;
+            mb.SetMask(&idle_vmask)?;
+            idle_end.SetBrush(&mb)?;
+        }
+        self.spec.Children()?.InsertAtTop(&idle_end)?;
 
         for v in [&self.glass, &self.tint, &self.lens, &self.spec] {
             let o: CompositionObject = v.cast()?;
@@ -1024,10 +1099,16 @@ impl GlassPanel {
             idle_rim_geo,
             idle_fade,
             idle_spec,
+            idle_hfade,
+            idle_hspec,
+            idle_vmask,
+            idle_end,
+            spec_a: Cell::new(0.27),
             live_cache: RefCell::new(None),
             idle_cache: RefCell::new(None),
             shape: Cell::new((0.0, 1.0, 1.0)),
         });
+        self.set_canvas(w, h)?;
         // Mulai dalam mode diam (ringan); dock menyalakan gembungan saat kursor masuk.
         self.live.set(true);
         self.set_live(false)
